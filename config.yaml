@@ -1,0 +1,27 @@
+project_root: .
+k_show: "{K_SHOW}"
+output_root: "{K_SHOW}/DistortionPlate/UndistPlate"
+stmap_root: "{K_SHOW}/DistortionPlate/STmap"
+nuke_executable: deadline
+nuke_version: "16.0"
+global_deadline_path: "{K_GLOBAL_DEADLINE_PATH}"
+nuke_template: "{K_SHOW}/DistortionPlate/nuke/template/{K_PRJ_CODE}_undist_template.nk"
+nuke_driver: undist_tool/nuke_driver.py
+studio_nuke_include_path: "{K_TOOLS_ROOT}/app/nuke/plugins/studio/Python/_include"
+default_colorspace: ACES2065-1
+use_studio_path_mappings: true
+pipeline_api_modules_path: "{K_PIPELINE_API_MODULES_PATH}"
+
+flowpt:
+  project_code: ""
+  reel_shot_link_field: shot_sg_reels_shots
+  reel_plate_path_field: sg_platefilepath
+  reel_stmap_field: sg_stmap
+  plate_colorspace: ""
+
+node_names:
+  plate_read: Read1
+  stmap_read: Read2
+  write_exr: Write43
+  write_jpg: Write7
+  write_thumbnail: Write1
