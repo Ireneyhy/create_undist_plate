@@ -11,17 +11,9 @@ UNRESOLVED_ENV_RE = re.compile(
     r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\{[A-Z][A-Z0-9_]*\}"
 )
 REQUIRED_TOP_LEVEL_KEYS = (
-    "k_show",
-    "output_root",
-    "stmap_root",
     "nuke_executable",
     "nuke_version",
     "nuke_template",
-    "nuke_driver",
-    "studio_nuke_include_path",
-    "default_colorspace",
-    "use_studio_path_mappings",
-    "pipeline_api_modules_path",
     "flowpt",
     "node_names",
 )
@@ -39,15 +31,27 @@ REQUIRED_NODE_NAME_KEYS = (
 )
 
 
+def tool_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def default_config_path() -> Path:
+    project_code = os.getenv("K_PRJ_CODE", "").strip().lower()
+    filename = f"{project_code}_config.yaml" if project_code else "_config.yaml"
+    return tool_root() / "show_configs" / filename
+
+
 def load_config(path: Path) -> dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
 
     config = _load_yaml(path)
+    _set_derived_config_values(config, path)
     _validate_required_config(config)
     _resolve_config_paths(config)
     _validate_resolved_config(config)
     config["_config_path"] = str(path)
+    config["_tool_root"] = str(path.resolve().parent)
     return config
 
 
@@ -133,16 +137,34 @@ def _validate_required_config(config: dict[str, Any]) -> None:
         raise ValueError(f"Missing required node_names key(s): {', '.join(missing_node_names)}")
 
 
+def _set_derived_config_values(config: dict[str, Any], path: Path) -> None:
+    k_show = os.getenv("K_SHOW", "").strip()
+    k_tools_root = os.getenv("K_TOOLS_ROOT", "").strip()
+    pipeline_api_modules_path = os.getenv("K_PIPELINE_API_MODULES_PATH", "").strip()
+    global_deadline_path = os.getenv("K_GLOBAL_DEADLINE_PATH", "").strip()
+
+    config["k_show"] = k_show
+    config["output_root"] = str(Path(k_show) / "DistortionPlate" / "UndistPlate") if k_show else ""
+    config["stmap_root"] = str(Path(k_show) / "DistortionPlate" / "STmap") if k_show else ""
+    config["pipeline_api_modules_path"] = pipeline_api_modules_path
+    config["global_deadline_path"] = global_deadline_path
+    config["use_studio_path_mappings"] = True
+    config["nuke_driver"] = str(Path(__file__).resolve().with_name("nuke_driver.py"))
+    config["plate_colorspace"] = "ACES2065-1"
+    config["studio_nuke_include_path"] = (
+        str(Path(k_tools_root) / "app" / "nuke" / "plugins" / "studio" / "Python" / "_include")
+        if k_tools_root
+        else ""
+    )
+    config["_tool_root"] = str(path.resolve().parent)
+
+
 def _resolve_config_paths(config: dict[str, Any]) -> None:
-    config["k_show"] = expand_config_value(str(config["k_show"]), config)
     _expand_config_strings(config, config)
 
     if str(config["nuke_executable"]).strip().lower() in {"deadline", "deadline_plugin", "auto"}:
-        if "global_deadline_path" not in config:
-            raise ValueError(
-                "Missing required config key: global_deadline_path "
-                "when nuke_executable resolves through Deadline."
-            )
+        if not str(config.get("global_deadline_path", "")).strip():
+            raise ValueError("K_GLOBAL_DEADLINE_PATH is required when Nuke resolves through Deadline.")
 
 
 def _expand_config_strings(value: Any, root_config: dict[str, Any]) -> None:
@@ -177,13 +199,20 @@ def _validate_resolved_config(config: dict[str, Any]) -> None:
         details = ", ".join(f"{path}={value}" for path, value in unresolved)
         raise ValueError(f"Unresolved environment variable(s) in config: {details}")
 
-    for key in ("k_show", "output_root", "stmap_root", "pipeline_api_modules_path"):
+    env_keys = (
+        ("k_show", "K_SHOW"),
+        ("output_root", "K_SHOW"),
+        ("stmap_root", "K_SHOW"),
+        ("pipeline_api_modules_path", "K_PIPELINE_API_MODULES_PATH"),
+        ("studio_nuke_include_path", "K_TOOLS_ROOT"),
+    )
+    for key, env_key in env_keys:
         if not str(config[key]).strip():
-            raise ValueError(f"Config key {key} must not be empty.")
+            raise ValueError(f"Environment variable {env_key} is required.")
 
     if str(config["nuke_executable"]).strip().lower() in {"deadline", "deadline_plugin", "auto"}:
         if not str(config.get("global_deadline_path", "")).strip():
-            raise ValueError("Config key global_deadline_path must not be empty.")
+            raise ValueError("Environment variable K_GLOBAL_DEADLINE_PATH is required.")
 
 
 def _find_unresolved_env_tokens(value: Any, path: str = ""):

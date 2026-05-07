@@ -11,10 +11,8 @@ from typing import Any
 from .models import FrameRange, PlateData
 from .path_utils import (
     ensure_pipeline_api_modules_path,
-    infer_exr_resolution,
     infer_sequence_frame_range,
     infer_sequence_timecode_range,
-    normalize_path,
     resolve_plate_path,
     resolve_stmap_value,
 )
@@ -29,6 +27,7 @@ class ShotgunFunctionFlowPTClient:
         self.plate_path_field = self.flowpt_config["reel_plate_path_field"]
         self.stmap_field = self.flowpt_config["reel_stmap_field"]
         self.link_field = self.flowpt_config["reel_shot_link_field"]
+        self.project: dict[str, Any] | None = None
         self.sgf = self._connect()
 
     def _connect(self):
@@ -38,18 +37,23 @@ class ShotgunFunctionFlowPTClient:
         except ImportError as exc:
             shotgun_function = self._import_shotgun_function_from_path(modules_path, exc)
 
-        project_code = (
-            self.flowpt_config.get("project_code")
-            or os.getenv("PRJ_CODE")
-            or os.getenv("K_PRJ_CODE")
-        )
-        if not project_code:
-            raise ValueError("Set flowpt.project_code, PRJ_CODE, or K_PRJ_CODE.")
-
-        sg, project, _project_id = shotgun_function.get_project(PRJ_CODE=project_code)
-        if sg is None or project is None:
-            raise ValueError(f"FlowPT project not found: {project_code}")
+        project = self._resolve_project(shotgun_function)
+        self.project = project
         return shotgun_function
+
+    def _resolve_project(self, shotgun_function):
+        sg_project_name = os.getenv("K_PRJ_CODE", "").strip()
+
+        if not sg_project_name:
+            raise ValueError("K_PRJ_CODE is not set")
+
+        try:
+            sg, project, _project_id = shotgun_function.get_project(PRJ_CODE=sg_project_name)
+        except TypeError as exc:
+            raise ValueError(f"Invalid project name: {sg_project_name}") from exc
+        if sg is not None and project is not None:
+            return project
+
 
     def _import_shotgun_function(self):
         with _without_shotgun_function_auto_init():
@@ -100,6 +104,38 @@ class ShotgunFunctionFlowPTClient:
         selected = self._select_reel(reels, reel)
         return self._to_plate_data(shot_data, selected)
 
+    def list_sequences(self) -> list[dict[str, Any]]:
+        sequences = self.sgf.get_sequence_list_with_filter([])
+        return sorted(sequences, key=lambda item: str(item.get("code") or item.get("name") or ""))
+
+    def list_shots(self, sequence: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        filters = []
+        if sequence is not None:
+            filters.append(["sg_sequence", "is", sequence])
+        shots = self.sgf.get_shot_list_with_filter(filters)
+        for shot in shots:
+            shot["_sequence_code"] = self._entity_code(shot.get("sg_sequence"))
+        return sorted(
+            shots,
+            key=lambda item: (str(item.get("_sequence_code") or ""), str(item.get("code") or "")),
+        )
+
+    def _entity_code(self, value: Any) -> str:
+        if isinstance(value, dict):
+            return str(value.get("code") or value.get("name") or "")
+        return str(value or "")
+
+    def get_reels_for_shot(self, shot: str) -> list[dict[str, Any]]:
+        shot_data = self.sgf.get_shot_data_by_name(shot)
+        if shot_data is None:
+            raise ValueError(f"FlowPT shot not found: {shot}")
+
+        reels = self._find_reels(shot_data)
+        for reel in reels:
+            reel["_resolved_plate_path"] = self._resolve_plate_field(reel)
+            reel["_resolved_stmap_path"] = self._resolve_stmap_field(reel)
+        return reels
+
     def _find_reels(self, shot_data: dict[str, Any]) -> list[dict[str, Any]]:
         fields = [
             "id", "code",
@@ -125,14 +161,15 @@ class ShotgunFunctionFlowPTClient:
                 return item
         return reels[0]
 
+    def _resolve_plate_field(self, reel_data: dict[str, Any]) -> str:
+        return resolve_plate_path(reel_data.get(self.plate_path_field), self.config)
+
+    def _resolve_stmap_field(self, reel_data: dict[str, Any]) -> str:
+        return resolve_stmap_value(reel_data.get(self.stmap_field), self.config)
+
     def _to_plate_data(self, shot_data: dict[str, Any], reel_data: dict[str, Any]) -> PlateData:
-        plate_path = reel_data.get(self.plate_path_field)
-        stmap = reel_data.get(self.stmap_field)
-        resolved_plate_path = resolve_plate_path(str(plate_path or ""), self.config)
-        resolved_stmap_path = resolve_stmap_value(str(stmap or ""), self.config)
-        stmap_resolution = infer_exr_resolution(resolved_stmap_path)
-        width = stmap_resolution[0] if stmap_resolution else None
-        height = stmap_resolution[1] if stmap_resolution else None
+        resolved_plate_path = self._resolve_plate_field(reel_data)
+        resolved_stmap_path = self._resolve_stmap_field(reel_data)
         source_frame_range = infer_sequence_frame_range(resolved_plate_path)
         source_timecode_range = infer_sequence_timecode_range(resolved_plate_path)
         frame_range = FrameRange(*source_frame_range) if source_frame_range else None
@@ -144,12 +181,10 @@ class ShotgunFunctionFlowPTClient:
             reel=reel_data.get("code") or "main",
             plate_path=resolved_plate_path,
             stmap_path=resolved_stmap_path,
-            colorspace=self.flowpt_config.get("plate_colorspace") or self.config["default_colorspace"],
+            colorspace=str(self.config["plate_colorspace"]),
             frame_range=frame_range,
             tc_in=tc_in,
             tc_out=tc_out,
-            width=width,
-            height=height,
             metadata={
                 "shot_id": shot_data.get("id"),
                 "reel_id": reel_data.get("id"),

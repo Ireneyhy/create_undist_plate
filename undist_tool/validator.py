@@ -8,9 +8,8 @@ from .path_utils import has_plate_files, validate_stmap_name
 
 
 class Validator:
-    def __init__(self, config: dict, allow_missing_inputs: bool = False):
+    def __init__(self, config: dict):
         self.config = config
-        self.allow_missing_inputs = allow_missing_inputs
 
     def validate(self, plate: PlateData, outputs: list[str] | None = None) -> ValidationResult:
         outputs = outputs or []
@@ -40,15 +39,13 @@ class Validator:
             return
         if has_plate_files(value):
             return
-        level = "WARNING" if self.allow_missing_inputs else "ERROR"
-        result.add(level, f"plate has no EXR files: {value}")
+        result.add("ERROR", f"plate has no EXR files: {value}")
 
     def _validate_input_path(self, result: ValidationResult, label: str, value: str) -> None:
         exists = Path(value).exists()
         if exists:
             return
-        level = "WARNING" if self.allow_missing_inputs else "ERROR"
-        result.add(level, f"{label} does not exist: {value}")
+        result.add("ERROR", f"{label} does not exist: {value}")
 
     def _validate_node_names(self, result: ValidationResult, outputs: list[str]) -> None:
         required = ["plate_read", "stmap_read"]

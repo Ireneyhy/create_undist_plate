@@ -6,7 +6,10 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .models import PlateData, UndistJob
-from .path_utils import derive_plate_name, resolution_text
+from .path_utils import derive_plate_name
+
+
+RESOLUTION_TOKEN = "{Resolution_WxH}"
 
 
 class JobBuilder:
@@ -17,7 +20,7 @@ class JobBuilder:
         output_root = Path(self.config["output_root"])
         shot_dir = plate_data.shot
         plate_name = derive_plate_name(plate_data.plate_path)
-        resolution = resolution_text(plate_data.width, plate_data.height)
+        resolution = RESOLUTION_TOKEN
         resolved_version = version or self._next_version(output_root, shot_dir, plate_name)
 
         output_paths: dict[str, str] = {}
@@ -46,10 +49,11 @@ class JobBuilder:
 
         nk_path = output_root / "nk" / f"{plate_data.shot}_{plate_name}_undist_{resolved_version}.nk"
         job_json_path = (
-            Path(self.config.get("project_root", "."))
-            / "log"
+            Path(self.config.get("_tool_root", "."))
+            / "_logs"
             / f"{shot_dir}_{plate_name}_undist_{resolved_version}.job.json"
         )
+        completion_marker_path = job_json_path.with_suffix(".done.json")
 
         return UndistJob(
             shot=plate_data.shot,
@@ -66,6 +70,7 @@ class JobBuilder:
             output_paths=output_paths,
             node_names=dict(self.config["node_names"]),
             job_json_path=str(job_json_path),
+            completion_marker_path=str(completion_marker_path),
         )
 
     def write_job(self, job: UndistJob) -> Path:

@@ -45,6 +45,7 @@ class UndistJob:
     output_paths: dict[str, str]
     node_names: dict[str, str]
     job_json_path: str
+    completion_marker_path: str
 
 
 @dataclass(frozen=True)

@@ -45,39 +45,63 @@ def execute_job(job: dict) -> None:
     nuke.root()["last_frame"].setValue(last)
 
     _set_read_node(nuke, nodes["stmap_read"], plate["stmap_path"])
+    resolution = _infer_render_resolution(nuke, nodes, job["output_paths"], plate_node)
+    job["resolution"] = resolution
+    _set_resolution_environment(resolution)
+    output_paths = _resolve_resolution_tokens(job["output_paths"], resolution)
 
     render_nodes: list[tuple[str, int, int]] = []
-    if "exr" in job["output_paths"]:
+    if "exr" in output_paths:
         _set_write_node(
             nuke,
             nodes["write_exr"],
-            job["output_paths"]["exr"],
+            output_paths["exr"],
             "exr",
             studio_nuke_function,
         )
         render_nodes.append((nodes["write_exr"], first, last))
-    if "jpg" in job["output_paths"]:
+    if "jpg" in output_paths:
         _set_write_node(
             nuke,
             nodes["write_jpg"],
-            job["output_paths"]["jpg"],
+            output_paths["jpg"],
             "jpeg",
             studio_nuke_function,
         )
         render_nodes.append((nodes["write_jpg"], first, last))
-    if "thumbnail" in job["output_paths"]:
+    if "thumbnail" in output_paths:
         _set_write_node(
             nuke,
             nodes["write_thumbnail"],
-            job["output_paths"]["thumbnail"],
+            output_paths["thumbnail"],
             "jpeg",
             studio_nuke_function,
         )
         render_nodes.append((nodes["write_thumbnail"], first, first))
 
+    if "txt" in output_paths:
+        _write_metadata_text(job, output_paths["txt"], resolution)
+
     nuke.scriptSaveAs(job["nuke_script_path"], overwrite=1)
     for node_name, render_first, render_last in render_nodes:
         nuke.execute(node_name, render_first, render_last)
+
+    _write_completion_marker(job, output_paths)
+    _hard_exit_after_success(0)
+
+
+def _write_completion_marker(job: dict, output_paths: dict) -> None:
+    marker_path = str(job.get("completion_marker_path") or "").strip()
+    if not marker_path:
+        return
+    payload = {
+        "status": "complete",
+        "job_json_path": job.get("job_json_path", ""),
+        "nuke_script_path": job.get("nuke_script_path", ""),
+        "output_paths": output_paths,
+    }
+    Path(marker_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(marker_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _set_read_node(nuke, node_name: str, file_path: str, **kwargs):
@@ -100,6 +124,86 @@ def _set_read_node(nuke, node_name: str, file_path: str, **kwargs):
 def _set_frame_knob(node, knob_name: str, value: int) -> None:
     if knob_name in node.knobs():
         node[knob_name].setValue(int(value))
+
+
+def _infer_render_resolution(nuke, nodes: dict, output_paths: dict, fallback_node) -> str:
+    for output_name, node_key in (
+        ("exr", "write_exr"),
+        ("jpg", "write_jpg"),
+        ("thumbnail", "write_thumbnail"),
+    ):
+        node_name = nodes.get(node_key)
+        if output_name in output_paths and node_name:
+            resolution = _node_format_resolution(_node(nuke, node_name))
+            if resolution:
+                return resolution
+
+    resolution = _node_format_resolution(fallback_node)
+    if resolution:
+        return resolution
+    raise RuntimeError("Could not infer render resolution from Nuke nodes.")
+
+
+def _node_format_resolution(node) -> str | None:
+    for candidate in _node_resolution_candidates(node):
+        if candidate:
+            width, height = candidate
+            if width > 0 and height > 0:
+                return f"{width}x{height}"
+    return None
+
+
+def _node_resolution_candidates(node):
+    try:
+        input_node = node.input(0)
+    except Exception:
+        input_node = None
+    if input_node is not None:
+        yield _format_size(input_node)
+
+    yield _format_size(node)
+
+
+def _format_size(node) -> tuple[int, int] | None:
+    try:
+        fmt = node.format()
+        return int(fmt.width()), int(fmt.height())
+    except Exception:
+        return None
+
+
+def _resolve_resolution_tokens(output_paths: dict, resolution: str) -> dict:
+    return {
+        key: str(value).replace("{Resolution_WxH}", resolution).replace("{Resolution WxH}", resolution)
+        for key, value in output_paths.items()
+    }
+
+
+def _set_resolution_environment(resolution: str) -> None:
+    os.environ["Resolution_WxH"] = resolution
+    os.environ["Resolution WxH"] = resolution
+
+
+def _write_metadata_text(job: dict, txt_path: str, resolution: str) -> None:
+    Path(txt_path).parent.mkdir(parents=True, exist_ok=True)
+    plate = job.get("plate", {})
+    frame_range = plate.get("frame_range")
+    if isinstance(frame_range, dict):
+        frame_range_text = f"{frame_range.get('first', '')}-{frame_range.get('last', '')}"
+    else:
+        frame_range_text = ""
+    width, height = resolution.split("x", 1) if "x" in resolution else ("", "")
+    lines = [
+        f"reelname {job.get('reel', '')}",
+        "",
+        f"input/width {width}",
+        f"input/height {height}",
+        "",
+        f"input/timecode {plate.get('tc_in') or ''}-{plate.get('tc_out') or ''}",
+        "",
+        f"framerange {frame_range_text}",
+    ]
+    Path(txt_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _plate_frame_range(plate: dict) -> tuple[int, int] | None:
@@ -231,5 +335,11 @@ def _load_studio_nuke_function(job: dict) -> Any | None:
     return nuke_function
 
 
+def _hard_exit_after_success(exit_code: int) -> None:
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(exit_code)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    _hard_exit_after_success(main())

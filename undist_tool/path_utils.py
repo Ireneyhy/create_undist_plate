@@ -27,10 +27,9 @@ def ensure_pipeline_api_modules_path(config: dict) -> str:
 
 def normalize_path(value: Any, config: dict) -> str:
     path = clean_path_text(_path_value_to_text(value)).replace("\\", "/").replace("￥", "/")
-    if bool(config["use_studio_path_mappings"]):
-        mapped = _map_with_studio_path_mappings(path, config)
-        if mapped != path:
-            return mapped.replace("\\", "/")
+    mapped = _map_with_studio_path_mappings(path, config)
+    if mapped != path:
+        return mapped.replace("\\", "/")
 
     for drive, mount in config.get("windows_drive_map", {}).items():
         drive_prefix = drive.replace("\\", "/")
@@ -62,27 +61,6 @@ def resolve_plate_path(value: Any, config: dict) -> str:
         + first_file.name[match.end(1) :]
     )
     return str(first_file.with_name(sequence_name))
-
-
-def infer_exr_resolution(exr_path: str) -> tuple[int, int] | None:
-    sample_path = _first_existing_exr_file(exr_path)
-    if sample_path is None:
-        return None
-
-    try:
-        import OpenEXR  # type: ignore
-    except ImportError:
-        return None
-
-    try:
-        exr_file = OpenEXR.InputFile(str(sample_path))
-        data_window = exr_file.header()["dataWindow"]
-        return (
-            int(data_window.max.x - data_window.min.x + 1),
-            int(data_window.max.y - data_window.min.y + 1),
-        )
-    except Exception:
-        return None
 
 
 def infer_sequence_frame_range(plate_path: str) -> tuple[int, int] | None:
@@ -198,6 +176,8 @@ def _first_existing_exr_file(exr_path: str) -> Path | None:
 
 def resolve_stmap_value(value: Any, config: dict) -> str:
     raw_text = clean_path_text(_path_value_to_text(value)).replace("\\", "/").replace("￥", "/")
+    if not raw_text:
+        return ""
     if "/" in raw_text:
         return normalize_path(raw_text, config)
 
@@ -275,12 +255,6 @@ def derive_plate_name(plate_path: str) -> str:
         if suffix:
             name = name[: -len(suffix)]
     return name or "plate"
-
-
-def resolution_text(width: int | None, height: int | None) -> str:
-    if width and height:
-        return f"{width}x{height}"
-    return "unknown_resolution"
 
 
 def has_plate_files(plate_path: str) -> bool:

@@ -83,6 +83,10 @@ def _load_call_deadline_command(config: dict[str, Any]):
     return module
 
 
+def deadline_command_path() -> str | None:
+    return _deadline_command_path()
+
+
 def _deadline_command_path() -> str | None:
     deadline_path = os.getenv("DEADLINE_PATH", "")
     if deadline_path:

@@ -1,0 +1,669 @@
+from __future__ import annotations
+
+import sys
+import traceback
+from pathlib import Path
+
+try:
+    from PySide6 import QtCore, QtWidgets
+except ImportError:
+    try:
+        from PySide2 import QtCore, QtWidgets
+    except ImportError as exc:
+        raise ImportError("Install PySide6 or PySide2 to run the UI.") from exc
+
+from .config import default_config_path, load_config
+from .flowpt_client import ShotgunFunctionFlowPTClient
+from .job_builder import JobBuilder
+from .models import PlateData
+from .nuke_runner import NukeRunner
+from .validator import Validator
+
+
+OUTPUTS = ("exr", "jpg", "thumbnail", "txt")
+PLATE_COLORSPACES = ("ACES2065-1", "ACEScg")
+
+
+class ShotLoadWorker(QtCore.QObject):
+    log = QtCore.Signal(str)
+    loaded = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+
+    def __init__(self, config_path: str):
+        super().__init__()
+        self.config_path = config_path
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            config = load_config(Path(self.config_path))
+            client = ShotgunFunctionFlowPTClient(config=config)
+            sequences = client.list_sequences()
+            shots = client.list_shots()
+            self.loaded.emit({"sequences": sequences, "shots": shots})
+        except Exception as exc:
+            self.log.emit(traceback.format_exc())
+            self.failed.emit(str(exc))
+
+
+class ReelLoadWorker(QtCore.QObject):
+    log = QtCore.Signal(str)
+    loaded = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+
+    def __init__(self, config_path: str, shot: str):
+        super().__init__()
+        self.config_path = config_path
+        self.shot = shot
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            config = load_config(Path(self.config_path))
+            client = ShotgunFunctionFlowPTClient(config=config)
+            reels = client.get_reels_for_shot(self.shot)
+            self.loaded.emit(
+                {
+                    "reels": reels,
+                    "plate_field": client.plate_path_field,
+                    "stmap_field": client.stmap_field,
+                }
+            )
+        except Exception as exc:
+            self.log.emit(traceback.format_exc())
+            self.failed.emit(str(exc))
+
+
+class JobWorker(QtCore.QObject):
+    log = QtCore.Signal(str)
+    finished = QtCore.Signal(bool, str)
+
+    def __init__(
+        self,
+        config_path: str,
+        shot: str,
+        reel: str,
+        colorspace: str,
+        outputs: list[str],
+        render_target: str,
+    ):
+        super().__init__()
+        self.config_path = config_path
+        self.shot = shot
+        self.reel = reel
+        self.colorspace = colorspace
+        self.outputs = outputs
+        self.render_target = render_target
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            self.log.emit(f"Loading config: {self.config_path}")
+            config = load_config(Path(self.config_path))
+            config["plate_colorspace"] = self.colorspace
+
+            self.log.emit(f"Fetching plate data for {self.shot}")
+            client = ShotgunFunctionFlowPTClient(config=config)
+            plate_data = client.get_plate_data(self.shot, self.reel or None)
+            self._log_plate_data(plate_data)
+
+            validator = Validator(config)
+            validation = validator.validate(plate_data, outputs=self.outputs)
+            if validation.messages:
+                for message in validation.messages:
+                    self.log.emit(f"{message.level}: {message.message}")
+            else:
+                self.log.emit("VALIDATION: OK")
+
+            if validation.has_errors:
+                self.finished.emit(False, "Validation failed.")
+                return
+
+            builder = JobBuilder(config)
+            job = builder.build(
+                plate_data,
+                version=None,
+                outputs=self.outputs,
+            )
+            job_json = builder.write_job(job)
+            self.log.emit(f"Wrote job JSON: {job_json}")
+            for label, path in job.output_paths.items():
+                self.log.emit(f"{label.upper()}: {path}")
+            self.log.emit(f"NK: {job.nuke_script_path}")
+
+            runner = NukeRunner(config)
+            if self.render_target == "deadline":
+                self.log.emit("Submitting to Deadline")
+                result = runner.submit_to_deadline(job_json)
+                self.log.emit("DEADLINE: " + " ".join(result.command))
+                if result.output:
+                    self.log.emit(result.output.rstrip())
+                if result.returncode != 0:
+                    self.finished.emit(False, f"Deadline submission failed with exit code {result.returncode}.")
+                    return
+                suffix = f" Job ID: {result.job_id}" if result.job_id else ""
+                self.finished.emit(True, "Submitted to Deadline." + suffix)
+            else:
+                self.log.emit("Starting local Nuke render")
+                result = runner.run(job_json)
+                self.log.emit("COMMAND: " + " ".join(result.command))
+                if result.returncode != 0:
+                    self.finished.emit(False, f"Nuke failed with exit code {result.returncode}.")
+                    return
+                self.finished.emit(True, "Local Nuke render finished.")
+        except Exception as exc:
+            self.log.emit(traceback.format_exc())
+            self.finished.emit(False, str(exc))
+
+    def _log_plate_data(self, plate_data: PlateData) -> None:
+        self.log.emit(f"Plate: {plate_data.plate_path}")
+        self.log.emit(f"STMap: {plate_data.stmap_path}")
+        self.log.emit(f"Plate Colorspace: {plate_data.colorspace}")
+        if plate_data.frame_range:
+            self.log.emit(
+                f"Frame range: {plate_data.frame_range.first}-{plate_data.frame_range.last}"
+            )
+        if plate_data.width and plate_data.height:
+            self.log.emit(f"Resolution: {plate_data.width}x{plate_data.height}")
+        if plate_data.tc_in or plate_data.tc_out:
+            self.log.emit(f"Timecode: {plate_data.tc_in or ''}-{plate_data.tc_out or ''}")
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self, default_config: str | None = None):
+        super().__init__()
+        self._thread: QtCore.QThread | None = None
+        self._worker: JobWorker | None = None
+        self._shot_thread: QtCore.QThread | None = None
+        self._shot_worker: ShotLoadWorker | None = None
+        self._reel_thread: QtCore.QThread | None = None
+        self._reel_worker: ReelLoadWorker | None = None
+        self._shots: list[dict] = []
+        self._sequences: list[dict] = []
+        self._reels: list[dict] = []
+        self._plate_path_field = "sg_platefilepath"
+        self._stmap_field = "sg_stmap"
+
+        self.setWindowTitle("Create Undist Plate")
+        self.resize(980, 720)
+
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+
+        layout = QtWidgets.QVBoxLayout(central)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(14)
+
+        form_panel = QtWidgets.QFrame()
+        form_panel.setObjectName("Panel")
+        form_layout = QtWidgets.QVBoxLayout(form_panel)
+        form_layout.setContentsMargins(16, 16, 16, 16)
+        form_layout.setSpacing(12)
+        layout.addWidget(form_panel)
+
+        config_row = QtWidgets.QHBoxLayout()
+        resolved_default_config = default_config or str(default_config_path())
+        self.config_edit = QtWidgets.QLineEdit(resolved_default_config)
+        self.config_edit.setPlaceholderText(str(default_config_path()))
+        browse_button = QtWidgets.QPushButton("Browse")
+        browse_button.clicked.connect(self._browse_config)
+        reload_button = QtWidgets.QPushButton("Reload ShotGrid")
+        reload_button.clicked.connect(self._load_shots)
+        config_row.addWidget(self._label("Config"), 0)
+        config_row.addWidget(self.config_edit, 1)
+        config_row.addWidget(browse_button, 0)
+        config_row.addWidget(reload_button, 0)
+        form_layout.addLayout(config_row)
+
+        input_grid = QtWidgets.QGridLayout()
+        input_grid.setHorizontalSpacing(12)
+        input_grid.setVerticalSpacing(10)
+        self.shot_search_edit = QtWidgets.QLineEdit()
+        self.shot_search_edit.setPlaceholderText("Filter shots")
+        self.shot_search_edit.textChanged.connect(self._filter_shots)
+        self.sequence_combo = QtWidgets.QComboBox()
+        self.sequence_combo.currentIndexChanged.connect(self._sequence_selection_changed)
+        self.shot_combo = QtWidgets.QComboBox()
+        self.shot_combo.currentIndexChanged.connect(self._shot_selection_changed)
+        self.reel_table = QtWidgets.QTableWidget(0, 3)
+        self.reel_table.setHorizontalHeaderLabels(["Reel", "Plate", "STMap"])
+        self.reel_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.reel_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.reel_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.reel_table.verticalHeader().setVisible(False)
+        self.reel_table.itemSelectionChanged.connect(self._reel_selection_changed)
+        self.colorspace_combo = QtWidgets.QComboBox()
+        self.colorspace_combo.addItems(PLATE_COLORSPACES)
+        self.sequence_combo.setMinimumWidth(360)
+        self.sequence_combo.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.shot_combo.setMinimumWidth(360)
+        self.shot_combo.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.shot_search_edit.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        input_grid.setColumnStretch(0, 0)
+        input_grid.setColumnStretch(1, 1)
+        input_grid.addWidget(self._label("Search"), 0, 0)
+        input_grid.addWidget(self.shot_search_edit, 0, 1)
+        input_grid.addWidget(self._label("Sequence"), 1, 0)
+        input_grid.addWidget(self.sequence_combo, 1, 1)
+        input_grid.addWidget(self._label("Shot"), 2, 0)
+        input_grid.addWidget(self.shot_combo, 2, 1)
+        input_grid.addWidget(self._label("Plate Colorspace"), 3, 0)
+        input_grid.addWidget(self.colorspace_combo, 3, 1)
+        form_layout.addLayout(input_grid)
+
+        self.reel_table.setMinimumHeight(128)
+        self.reel_table.horizontalHeader().setStretchLastSection(True)
+        self.reel_table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        self.reel_table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
+        self.reel_table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
+        form_layout.addWidget(self.reel_table)
+
+        self.plate_detail = QtWidgets.QPlainTextEdit()
+        self.plate_detail.setReadOnly(True)
+        self.plate_detail.setMaximumHeight(64)
+        form_layout.addWidget(self.plate_detail)
+
+        outputs_row = QtWidgets.QHBoxLayout()
+        outputs_row.addWidget(self._label("Outputs"), 0)
+        self.output_checks: dict[str, QtWidgets.QCheckBox] = {}
+        for output in OUTPUTS:
+            checkbox = QtWidgets.QCheckBox(output.upper() if output != "thumbnail" else "Thumbnail")
+            checkbox.setChecked(True)
+            self.output_checks[output] = checkbox
+            outputs_row.addWidget(checkbox, 0)
+        outputs_row.addStretch(1)
+        form_layout.addLayout(outputs_row)
+
+        options_row = QtWidgets.QHBoxLayout()
+        options_row.addWidget(self._label("Target"), 0)
+        self.local_render_radio = QtWidgets.QRadioButton("Render locally")
+        self.deadline_radio = QtWidgets.QRadioButton("Submit to Deadline")
+        self.local_render_radio.setChecked(True)
+        options_row.addWidget(self.local_render_radio)
+        options_row.addWidget(self.deadline_radio)
+        options_row.addStretch(1)
+        form_layout.addLayout(options_row)
+
+        action_row = QtWidgets.QHBoxLayout()
+        action_row.addStretch(1)
+        self.build_button = QtWidgets.QPushButton("Render")
+        self.build_button.clicked.connect(self._start_build)
+        action_row.addWidget(self.build_button)
+        form_layout.addLayout(action_row)
+
+        self.status_label = QtWidgets.QLabel("Ready")
+        self.status_label.setObjectName("StatusLabel")
+        layout.addWidget(self.status_label)
+
+        self.log_edit = QtWidgets.QPlainTextEdit()
+        self.log_edit.setReadOnly(True)
+        self.log_edit.setLineWrapMode(self._plain_text_no_wrap())
+        layout.addWidget(self.log_edit, 1)
+
+        self._apply_dark_theme()
+        QtCore.QTimer.singleShot(0, self._load_shots)
+
+    def _label(self, text: str) -> QtWidgets.QLabel:
+        label = QtWidgets.QLabel(text)
+        label.setObjectName("FieldLabel")
+        return label
+
+    def _plain_text_no_wrap(self):
+        no_wrap = getattr(QtWidgets.QPlainTextEdit, "NoWrap", None)
+        if no_wrap is not None:
+            return no_wrap
+        return QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap
+
+    def _browse_config(self) -> None:
+        path, _selected_filter = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select config",
+            self.config_edit.text() or str(Path.cwd()),
+            "YAML files (*.yaml *.yml);;All files (*)",
+        )
+        if path:
+            self.config_edit.setText(path)
+            self._load_shots()
+
+    def _load_shots(self) -> None:
+        if self._shot_thread is not None:
+            return
+        self.status_label.setText("Loading ShotGrid shots...")
+        self.sequence_combo.clear()
+        self.shot_combo.clear()
+        self._clear_reel_table()
+        self.plate_detail.clear()
+        self._shots = []
+        self._sequences = []
+        self._reels = []
+        self._shot_thread = QtCore.QThread(self)
+        self._shot_worker = ShotLoadWorker(self.config_edit.text().strip() or str(default_config_path()))
+        self._shot_worker.moveToThread(self._shot_thread)
+        self._shot_thread.started.connect(self._shot_worker.run)
+        self._shot_worker.log.connect(self._append_log)
+        self._shot_worker.loaded.connect(self._shots_loaded)
+        self._shot_worker.failed.connect(self._shot_load_failed)
+        self._shot_worker.loaded.connect(self._shot_thread.quit)
+        self._shot_worker.failed.connect(self._shot_thread.quit)
+        self._shot_worker.loaded.connect(self._shot_worker.deleteLater)
+        self._shot_worker.failed.connect(self._shot_worker.deleteLater)
+        self._shot_thread.finished.connect(self._shot_thread.deleteLater)
+        self._shot_thread.finished.connect(self._clear_shot_thread)
+        self._shot_thread.start()
+
+    @QtCore.Slot(object)
+    def _shots_loaded(self, payload: object) -> None:
+        if isinstance(payload, dict):
+            self._sequences = list(payload.get("sequences") or [])
+            self._shots = list(payload.get("shots") or [])
+        else:
+            self._sequences = []
+            self._shots = list(payload)
+        self._populate_sequences()
+        self._filter_shots(self.shot_search_edit.text())
+        self.status_label.setText(f"Loaded {len(self._shots)} shots.")
+
+    @QtCore.Slot(str)
+    def _shot_load_failed(self, message: str) -> None:
+        self.status_label.setText("ShotGrid shot load failed.")
+        QtWidgets.QMessageBox.warning(self, "Create Undist Plate", message)
+
+    def _clear_shot_thread(self) -> None:
+        self._shot_thread = None
+        self._shot_worker = None
+
+    def _populate_sequences(self) -> None:
+        selected = self.sequence_combo.currentText()
+        self.sequence_combo.blockSignals(True)
+        self.sequence_combo.clear()
+        self.sequence_combo.addItem("All sequences", "")
+        for sequence in self._sequences:
+            code = self._sequence_code(sequence)
+            if code:
+                self.sequence_combo.addItem(code, sequence)
+        if selected:
+            index = self.sequence_combo.findText(selected)
+            if index >= 0:
+                self.sequence_combo.setCurrentIndex(index)
+        elif self.sequence_combo.count() > 1:
+            self.sequence_combo.setCurrentIndex(1)
+        self.sequence_combo.blockSignals(False)
+
+    def _sequence_selection_changed(self, _index: int) -> None:
+        self._filter_shots(self.shot_search_edit.text())
+
+    def _filter_shots(self, text: str) -> None:
+        selected = self.shot_combo.currentText()
+        selected_sequence = self.sequence_combo.currentData()
+        selected_sequence_code = self._sequence_code(selected_sequence) if isinstance(selected_sequence, dict) else ""
+        query = text.strip().lower()
+        self.shot_combo.blockSignals(True)
+        self.shot_combo.clear()
+        for shot in self._shots:
+            code = str(shot.get("code") or "")
+            sequence = self._shot_sequence(shot)
+            if selected_sequence_code and sequence != selected_sequence_code:
+                continue
+            if not query or query in code.lower():
+                self.shot_combo.addItem(code, shot)
+        if selected:
+            index = self.shot_combo.findText(selected)
+            if index >= 0:
+                self.shot_combo.setCurrentIndex(index)
+        self.shot_combo.blockSignals(False)
+        self._shot_selection_changed(self.shot_combo.currentIndex())
+
+    def _shot_sequence(self, shot: dict) -> str:
+        return str(shot.get("_sequence_code") or "")
+
+    def _sequence_code(self, sequence: object) -> str:
+        if isinstance(sequence, dict):
+            return str(sequence.get("code") or sequence.get("name") or "")
+        return str(sequence or "")
+
+    def _shot_selection_changed(self, index: int) -> None:
+        shot = self.shot_combo.currentText().strip()
+        if index < 0 or not shot:
+            self._clear_reel_table()
+            self.plate_detail.clear()
+            return
+        self._load_reels(shot)
+
+    def _load_reels(self, shot: str) -> None:
+        if self._reel_thread is not None:
+            return
+        self.status_label.setText(f"Loading reels for {shot}...")
+        self._clear_reel_table()
+        self.plate_detail.clear()
+        self._reels = []
+        self._reel_thread = QtCore.QThread(self)
+        self._reel_worker = ReelLoadWorker(self.config_edit.text().strip() or str(default_config_path()), shot)
+        self._reel_worker.moveToThread(self._reel_thread)
+        self._reel_thread.started.connect(self._reel_worker.run)
+        self._reel_worker.log.connect(self._append_log)
+        self._reel_worker.loaded.connect(self._reels_loaded)
+        self._reel_worker.failed.connect(self._reel_load_failed)
+        self._reel_worker.loaded.connect(self._reel_thread.quit)
+        self._reel_worker.failed.connect(self._reel_thread.quit)
+        self._reel_worker.loaded.connect(self._reel_worker.deleteLater)
+        self._reel_worker.failed.connect(self._reel_worker.deleteLater)
+        self._reel_thread.finished.connect(self._reel_thread.deleteLater)
+        self._reel_thread.finished.connect(self._clear_reel_thread)
+        self._reel_thread.start()
+
+    @QtCore.Slot(object)
+    def _reels_loaded(self, payload: object) -> None:
+        if isinstance(payload, dict):
+            self._reels = list(payload.get("reels") or [])
+            self._plate_path_field = str(payload.get("plate_field") or self._plate_path_field)
+            self._stmap_field = str(payload.get("stmap_field") or self._stmap_field)
+        else:
+            self._reels = list(payload)
+        self.reel_table.blockSignals(True)
+        self._clear_reel_table()
+        self.reel_table.setRowCount(len(self._reels))
+        for row, reel in enumerate(self._reels):
+            code = str(reel.get("code") or "")
+            plate = self._reel_path_value(reel, "_resolved_plate_path", self._plate_path_field)
+            stmap = self._reel_path_value(reel, "_resolved_stmap_path", self._stmap_field)
+            for column, value in enumerate((code, plate, stmap)):
+                display = self._table_display_value(value, column > 0)
+                item = QtWidgets.QTableWidgetItem(display)
+                item.setToolTip(value or "Missing ShotGrid value")
+                item.setData(QtCore.Qt.UserRole, reel)
+                self.reel_table.setItem(row, column, item)
+        self.reel_table.blockSignals(False)
+        if self._reels:
+            self.reel_table.selectRow(0)
+        else:
+            self._reel_selection_changed()
+        self.status_label.setText(f"Loaded {len(self._reels)} reels.")
+
+    @QtCore.Slot(str)
+    def _reel_load_failed(self, message: str) -> None:
+        self.status_label.setText("ShotGrid reel load failed.")
+        QtWidgets.QMessageBox.warning(self, "Create Undist Plate", message)
+
+    def _clear_reel_thread(self) -> None:
+        self._reel_thread = None
+        self._reel_worker = None
+
+    def _clear_reel_table(self) -> None:
+        self.reel_table.clearContents()
+        self.reel_table.setRowCount(0)
+
+    def _reel_path_value(self, reel: dict, resolved_key: str, source_field: str) -> str:
+        value = reel.get(resolved_key) or reel.get(source_field) or ""
+        return str(value) if value else ""
+
+    def _table_display_value(self, value: str, is_path: bool) -> str:
+        if not value:
+            return "Missing" if is_path else ""
+        return Path(value).name if is_path else value
+
+    def _selected_reel(self) -> dict | None:
+        row = self.reel_table.currentRow()
+        if row < 0:
+            return None
+        item = self.reel_table.item(row, 0)
+        reel = item.data(QtCore.Qt.UserRole) if item else None
+        return reel if isinstance(reel, dict) else None
+
+    def _reel_selection_changed(self) -> None:
+        reel = self._selected_reel()
+        if not isinstance(reel, dict):
+            self.plate_detail.clear()
+            return
+        plate = self._reel_path_value(reel, "_resolved_plate_path", self._plate_path_field)
+        stmap = self._reel_path_value(reel, "_resolved_stmap_path", self._stmap_field)
+        self.plate_detail.setPlainText(f"Selected reel: {reel.get('code') or ''}\nPlate: {plate or 'Missing'}\nSTMap: {stmap or 'Missing'}")
+
+    def _start_build(self) -> None:
+        shot = self.shot_combo.currentText().strip()
+        if not shot:
+            self.status_label.setText("Shot is required.")
+            self.shot_combo.setFocus()
+            return
+        reel_data = self._selected_reel()
+        reel = str(reel_data.get("code") or "") if isinstance(reel_data, dict) else ""
+        if not reel:
+            self.status_label.setText("Reel / plate is required.")
+            self.reel_table.setFocus()
+            return
+
+        outputs = [
+            output for output, checkbox in self.output_checks.items() if checkbox.isChecked()
+        ]
+        if not outputs:
+            self.status_label.setText("Select at least one output.")
+            return
+
+        self.log_edit.clear()
+        self.status_label.setText("Working...")
+        self.build_button.setEnabled(False)
+
+        self._thread = QtCore.QThread(self)
+        self._worker = JobWorker(
+            config_path=self.config_edit.text().strip() or str(default_config_path()),
+            shot=shot,
+            reel=reel,
+            colorspace=self.colorspace_combo.currentText(),
+            outputs=outputs,
+            render_target="deadline" if self.deadline_radio.isChecked() else "local",
+        )
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.log.connect(self._append_log)
+        self._worker.finished.connect(self._thread.quit)
+        self._worker.finished.connect(self._finish_build)
+        self._worker.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._thread.deleteLater)
+        self._thread.finished.connect(self._clear_build_thread)
+        self._thread.start()
+
+    @QtCore.Slot(str)
+    def _append_log(self, message: str) -> None:
+        self.log_edit.appendPlainText(message)
+
+    @QtCore.Slot(bool, str)
+    def _finish_build(self, success: bool, message: str) -> None:
+        self.status_label.setText(message)
+        self.build_button.setEnabled(True)
+
+        if not success:
+            QtWidgets.QMessageBox.warning(self, "Create Undist Plate", message)
+
+    def _clear_build_thread(self) -> None:
+        self._thread = None
+        self._worker = None
+
+    def _apply_dark_theme(self) -> None:
+        self.setStyleSheet(
+            """
+            QWidget {
+                background: #15171c;
+                color: #e7eaf0;
+                font-size: 13px;
+            }
+            QFrame#Panel {
+                background: #20242c;
+                border: 1px solid #343a46;
+                border-radius: 8px;
+            }
+            QLabel#FieldLabel {
+                color: #aeb6c6;
+                min-width: 62px;
+            }
+            QLabel#StatusLabel {
+                color: #b9c3d7;
+                padding-left: 2px;
+            }
+            QLineEdit,
+            QPlainTextEdit {
+                background: #0f1116;
+                border: 1px solid #343a46;
+                border-radius: 5px;
+                selection-background-color: #3867d6;
+                padding: 7px 9px;
+            }
+            QLineEdit:focus,
+            QPlainTextEdit:focus {
+                border-color: #5f7fd8;
+            }
+            QRadioButton,
+            QCheckBox {
+                spacing: 7px;
+                color: #d9dee8;
+            }
+            QRadioButton::indicator,
+            QCheckBox::indicator {
+                width: 15px;
+                height: 15px;
+                border-radius: 3px;
+                border: 1px solid #5a6270;
+                background: #11141a;
+            }
+            QRadioButton::indicator:checked,
+            QCheckBox::indicator:checked {
+                background: #5f7fd8;
+                border-color: #7d98ea;
+            }
+            QPushButton {
+                background: #2d3442;
+                border: 1px solid #465064;
+                border-radius: 5px;
+                padding: 7px 14px;
+                min-width: 86px;
+            }
+            QPushButton:hover {
+                background: #374052;
+            }
+            QPushButton:pressed {
+                background: #252b36;
+            }
+            QPushButton:disabled {
+                color: #747b88;
+                background: #20242b;
+                border-color: #303641;
+            }
+            QMessageBox {
+                background: #20242c;
+            }
+            """
+        )
+
+
+def run_ui(default_config: str | None = None) -> int:
+    app = QtWidgets.QApplication.instance()
+    owns_app = app is None
+    if app is None:
+        app = QtWidgets.QApplication(sys.argv)
+
+    window = MainWindow(default_config=default_config)
+    window.show()
+    app._undist_tool_window = window
+
+    if owns_app:
+        exec_method = app.exec_ if hasattr(app, "exec_") else app.exec
+        return int(exec_method())
+    return 0
