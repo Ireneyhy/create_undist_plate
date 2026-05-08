@@ -18,20 +18,17 @@ python3 main.py --shot CHJ2_111A_0010
 
 Plate Read node colorspace is selected at run time. The UI exposes a dropdown with `ACES2065-1` and `ACEScg`; the CLI accepts `--colorspace ACES2065-1` or `--colorspace ACEScg`.
 
-Render target is selected at run time. The UI offers `Render locally` and `Submit to Deadline`; the CLI accepts `--target local` or `--target deadline`. Deadline submission uses a single CommandLine task that runs the same Nuke driver as local rendering.
+Render target is selected at run time. The UI offers `Render locally` and `Submit to Deadline`; the CLI accepts `--target local` or `--target deadline`. Both targets first prepare and save the final `.nk` scene locally. Local render renders that saved scene directly; Deadline submission sends the saved scene to the Deadline Nuke plugin.
 
 Output versions are always auto-incremented from the existing EXR publish folders; there is no manual version entry.
 
 By default, the tool loads `show_configs/{K_PRJ_CODE.lower()}_config.yaml` from the tool root. Before rendering, ensure the upstream launcher has exported the studio environment variables. The tool derives show and studio paths from `K_SHOW`, `K_TOOLS_ROOT`, `K_PIPELINE_API_MODULES_PATH`, and `K_GLOBAL_DEADLINE_PATH` instead of storing those paths in YAML.
 
-Nuke can be resolved from the Deadline Nuke plugin settings:
+Only `nuke_version` is stored in the show config. The runner resolves the local installed Nuke executable automatically, for example `/opt/Nuke16.0v8/Nuke16.0` on Linux, `C:/Program Files/Nuke16.0v*/Nuke16.0.exe` on Windows, or `/Applications/Nuke16.0v*.app/...` on macOS. If a local install cannot be found, it falls back to the Deadline Nuke plugin executable config for the same version.
 
 ```yaml
-nuke_executable: deadline
 nuke_version: "16.0"
 ```
-
-The resolver uses `K_GLOBAL_DEADLINE_PATH/CallDeadlineCommand.py` to query the active Deadline repository plugin path, then reads `Nuke.param` for the matching `RenderExecutable##_#` entry. Set `nuke_executable` to an explicit path if you need to override Deadline.
 
 The output paths follow the v4 requirements document:
 

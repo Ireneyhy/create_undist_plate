@@ -11,7 +11,6 @@ UNRESOLVED_ENV_RE = re.compile(
     r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\{[A-Z][A-Z0-9_]*\}"
 )
 REQUIRED_TOP_LEVEL_KEYS = (
-    "nuke_executable",
     "nuke_version",
     "nuke_template",
     "flowpt",
@@ -162,10 +161,6 @@ def _set_derived_config_values(config: dict[str, Any], path: Path) -> None:
 def _resolve_config_paths(config: dict[str, Any]) -> None:
     _expand_config_strings(config, config)
 
-    if str(config["nuke_executable"]).strip().lower() in {"deadline", "deadline_plugin", "auto"}:
-        if not str(config.get("global_deadline_path", "")).strip():
-            raise ValueError("K_GLOBAL_DEADLINE_PATH is required when Nuke resolves through Deadline.")
-
 
 def _expand_config_strings(value: Any, root_config: dict[str, Any]) -> None:
     if isinstance(value, dict):
@@ -210,9 +205,6 @@ def _validate_resolved_config(config: dict[str, Any]) -> None:
         if not str(config[key]).strip():
             raise ValueError(f"Environment variable {env_key} is required.")
 
-    if str(config["nuke_executable"]).strip().lower() in {"deadline", "deadline_plugin", "auto"}:
-        if not str(config.get("global_deadline_path", "")).strip():
-            raise ValueError("Environment variable K_GLOBAL_DEADLINE_PATH is required.")
 
 
 def _find_unresolved_env_tokens(value: Any, path: str = ""):

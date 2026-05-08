@@ -166,17 +166,30 @@ class NukeRunner:
         return ".".join(parts[:2])
 
     def _resolve_nuke_executable(self) -> str:
-        configured = str(self.config["nuke_executable"]).strip()
-        if configured.lower() in ("deadline", "deadline_plugin", "auto", ""):
-            deadline_executable = resolve_nuke_executable_from_deadline(self.config)
-            if deadline_executable:
-                return deadline_executable
-            if configured.lower() in ("deadline", "deadline_plugin"):
-                raise FileNotFoundError(
-                    "Could not resolve Nuke executable from Deadline Nuke plugin config."
-                )
-            raise FileNotFoundError("Could not resolve Nuke executable from configured source.")
-        return configured
+        local_executable = self._resolve_local_nuke_executable()
+        if local_executable:
+            return local_executable
+
+        deadline_executable = resolve_nuke_executable_from_deadline(self.config)
+        if deadline_executable:
+            return deadline_executable
+
+        raise FileNotFoundError(
+            f"Could not resolve local Nuke {self.config['nuke_version']} executable. "
+            "Install Nuke locally or check Deadline Nuke plugin executable config."
+        )
+
+    def _resolve_local_nuke_executable(self) -> str | None:
+        version = str(self.config["nuke_version"]).strip()
+        candidates = _local_nuke_candidates(version)
+        for candidate in candidates:
+            if Path(candidate).exists():
+                return str(candidate)
+        for name in _local_nuke_binary_names(version):
+            executable = shutil.which(name)
+            if executable:
+                return executable
+        return None
 
     def _is_executable_available(self, executable: str) -> bool:
         if "/" in executable or "\\" in executable:
@@ -209,6 +222,46 @@ class NukeRunner:
         except Exception:
             return ""
         return str(marker.get("status") or "")
+
+
+def _local_nuke_candidates(version: str) -> list[Path]:
+    names = _local_nuke_binary_names(version)
+    candidates: list[Path] = []
+    if os.name == "nt":
+        roots = [Path(os.environ.get("ProgramFiles", "C:/Program Files"))]
+        candidates.extend(root / name / f"{name}.exe" for root in roots for name in names)
+    elif sys_platform_darwin():
+        candidates.extend(
+            Path("/Applications") / f"{name}.app" / "Contents" / "MacOS" / name
+            for name in names
+        )
+    else:
+        for root in (Path("/opt"), Path("/usr/local")):
+            candidates.extend(root / name / name for name in names)
+            for name in names:
+                try:
+                    candidates.extend(sorted(root.glob(f"{name}v*/{name}")))
+                except OSError:
+                    pass
+    return candidates
+
+
+def _local_nuke_binary_names(version: str) -> list[str]:
+    version = version.strip()
+    names = []
+    if version:
+        names.append(f"Nuke{version}")
+        if "." in version:
+            major = version.split(".", 1)[0]
+            names.append(f"Nuke{major}")
+    names.append("Nuke")
+    return list(dict.fromkeys(names))
+
+
+def sys_platform_darwin() -> bool:
+    import sys
+
+    return sys.platform == "darwin"
 
 
 def _sequence_write_nodes(job: dict) -> list[str]:
