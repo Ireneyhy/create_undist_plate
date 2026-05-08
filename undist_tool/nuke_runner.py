@@ -131,16 +131,18 @@ class NukeRunner:
         write_nodes: list[str],
     ) -> None:
         job_name = f"Undist {job.get('shot', '')} {job.get('plate_name', '')} {job.get('version', '')}".strip()
-        group = os.getenv("K_SG_KSN_PROJECT_TYPE", "").strip().lower()
+        pool = os.getenv("K_SG_KSN_PROJECT_TYPE", "").strip().lower()
         first, last = _render_frame_range(job)
 
         job_lines = [
             "Plugin=Nuke",
+            "Group=nuke",
+            "SecondaryPool=all",
             f"Name={job_name}",
             f"Frames={first}-{last}",
         ]
-        if group:
-            job_lines.append(f"Group={group}")
+        if pool:
+            job_lines.append(f"Pool={pool}")
         job_info.write_text("\n".join(job_lines) + "\n", encoding="utf-8")
 
         plugin_info.write_text(

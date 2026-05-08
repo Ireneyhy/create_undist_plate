@@ -74,7 +74,7 @@ class ReelLoadWorker(QtCore.QObject):
             self.failed.emit(str(exc))
 
 
-class JobWorker(QtCore.QObject):
+class SingleJobWorker(QtCore.QObject):
     log = QtCore.Signal(str)
     finished = QtCore.Signal(bool, str)
 
@@ -169,11 +169,80 @@ class JobWorker(QtCore.QObject):
             self.log.emit(f"Timecode: {plate_data.tc_in or ''}-{plate_data.tc_out or ''}")
 
 
+class QueueJobWorker(QtCore.QObject):
+    log = QtCore.Signal(str)
+    finished = QtCore.Signal(bool, str)
+
+    def __init__(
+        self,
+        config_path: str,
+        queue_items: list[dict],
+        colorspace: str,
+        outputs: list[str],
+    ):
+        super().__init__()
+        self.config_path = config_path
+        self.queue_items = queue_items
+        self.colorspace = colorspace
+        self.outputs = outputs
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            config = load_config(Path(self.config_path))
+            config["plate_colorspace"] = self.colorspace
+            client = ShotgunFunctionFlowPTClient(config=config)
+            validator = Validator(config)
+            builder = JobBuilder(config)
+            runner = NukeRunner(config)
+
+            submitted = 0
+            failures: list[str] = []
+            for index, item in enumerate(self.queue_items, start=1):
+                shot = str(item.get("shot") or "")
+                reel = str(item.get("reel") or "")
+                label = f"{shot} / {reel}"
+                self.log.emit(f"[{index}/{len(self.queue_items)}] Fetching {label}")
+                try:
+                    plate_data = client.get_plate_data(shot, reel or None)
+                    validation = validator.validate(plate_data, outputs=self.outputs)
+                    for message in validation.messages:
+                        self.log.emit(f"{label}: {message.level}: {message.message}")
+                    if validation.has_errors:
+                        failures.append(f"{label}: validation failed")
+                        continue
+
+                    job = builder.build(plate_data, version=None, outputs=self.outputs)
+                    job_json = builder.write_job(job)
+                    self.log.emit(f"{label}: wrote job JSON {job_json}")
+                    result = runner.submit_to_deadline(job_json)
+                    self.log.emit(f"{label}: DEADLINE {' '.join(result.command)}")
+                    if result.output:
+                        self.log.emit(result.output.rstrip())
+                    if result.returncode != 0:
+                        failures.append(f"{label}: Deadline submission failed with exit code {result.returncode}")
+                        continue
+                    submitted += 1
+                    suffix = f" ({result.job_id})" if result.job_id else ""
+                    self.log.emit(f"{label}: submitted{suffix}")
+                except Exception as exc:
+                    self.log.emit(traceback.format_exc())
+                    failures.append(f"{label}: {exc}")
+
+            if failures:
+                self.finished.emit(False, f"Submitted {submitted}/{len(self.queue_items)} Deadline jobs. Failures: {len(failures)}")
+            else:
+                self.finished.emit(True, f"Submitted {submitted} Deadline jobs.")
+        except Exception as exc:
+            self.log.emit(traceback.format_exc())
+            self.finished.emit(False, str(exc))
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, default_config: str | None = None):
         super().__init__()
         self._thread: QtCore.QThread | None = None
-        self._worker: JobWorker | None = None
+        self._worker: QtCore.QObject | None = None
         self._shot_thread: QtCore.QThread | None = None
         self._shot_worker: ShotLoadWorker | None = None
         self._reel_thread: QtCore.QThread | None = None
@@ -181,6 +250,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._shots: list[dict] = []
         self._sequences: list[dict] = []
         self._reels: list[dict] = []
+        self._deadline_queue: list[dict] = []
+        self._active_render_target = ""
         self._plate_path_field = "sg_platefilepath"
         self._stmap_field = "sg_stmap"
 
@@ -258,10 +329,34 @@ class MainWindow(QtWidgets.QMainWindow):
         self.reel_table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
         form_layout.addWidget(self.reel_table)
 
-        self.plate_detail = QtWidgets.QPlainTextEdit()
-        self.plate_detail.setReadOnly(True)
-        self.plate_detail.setMaximumHeight(64)
-        form_layout.addWidget(self.plate_detail)
+        queue_add_row = QtWidgets.QHBoxLayout()
+        self.add_queue_button = QtWidgets.QPushButton("キューに入れる")
+        self.add_queue_button.clicked.connect(self._add_selected_to_queue)
+        queue_add_row.addWidget(self.add_queue_button)
+        queue_add_row.addStretch(1)
+        form_layout.addLayout(queue_add_row)
+
+        self.queue_table = QtWidgets.QTableWidget(0, 3)
+        self.queue_table.setHorizontalHeaderLabels(["Shot", "Reel", "Plate"])
+        self.queue_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.queue_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.queue_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.queue_table.verticalHeader().setVisible(False)
+        self.queue_table.setMaximumHeight(110)
+        self.queue_table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        self.queue_table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+        self.queue_table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
+        form_layout.addWidget(self.queue_table)
+
+        queue_edit_row = QtWidgets.QHBoxLayout()
+        queue_edit_row.addStretch(1)
+        self.remove_queue_button = QtWidgets.QPushButton("削除")
+        self.remove_queue_button.clicked.connect(self._remove_selected_queue_item)
+        self.clear_queue_button = QtWidgets.QPushButton("キューをクリア")
+        self.clear_queue_button.clicked.connect(self._clear_deadline_queue)
+        queue_edit_row.addWidget(self.remove_queue_button)
+        queue_edit_row.addWidget(self.clear_queue_button)
+        form_layout.addLayout(queue_edit_row)
 
         outputs_row = QtWidgets.QHBoxLayout()
         outputs_row.addWidget(self._label("Outputs"), 0)
@@ -274,21 +369,14 @@ class MainWindow(QtWidgets.QMainWindow):
         outputs_row.addStretch(1)
         form_layout.addLayout(outputs_row)
 
-        options_row = QtWidgets.QHBoxLayout()
-        options_row.addWidget(self._label("Target"), 0)
-        self.local_render_radio = QtWidgets.QRadioButton("Render locally")
-        self.deadline_radio = QtWidgets.QRadioButton("Submit to Deadline")
-        self.local_render_radio.setChecked(True)
-        options_row.addWidget(self.local_render_radio)
-        options_row.addWidget(self.deadline_radio)
-        options_row.addStretch(1)
-        form_layout.addLayout(options_row)
-
         action_row = QtWidgets.QHBoxLayout()
         action_row.addStretch(1)
-        self.build_button = QtWidgets.QPushButton("Render")
-        self.build_button.clicked.connect(self._start_build)
-        action_row.addWidget(self.build_button)
+        self.deadline_button = QtWidgets.QPushButton("Submit to Deadline")
+        self.deadline_button.clicked.connect(self._submit_to_deadline)
+        self.local_render_button = QtWidgets.QPushButton("Render Locally (1 job)")
+        self.local_render_button.clicked.connect(self._render_locally)
+        action_row.addWidget(self.deadline_button)
+        action_row.addWidget(self.local_render_button)
         form_layout.addLayout(action_row)
 
         self.status_label = QtWidgets.QLabel("Ready")
@@ -332,7 +420,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sequence_combo.clear()
         self.shot_combo.clear()
         self._clear_reel_table()
-        self.plate_detail.clear()
         self._shots = []
         self._sequences = []
         self._reels = []
@@ -425,7 +512,6 @@ class MainWindow(QtWidgets.QMainWindow):
         shot = self.shot_combo.currentText().strip()
         if index < 0 or not shot:
             self._clear_reel_table()
-            self.plate_detail.clear()
             return
         self._load_reels(shot)
 
@@ -434,7 +520,6 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.status_label.setText(f"Loading reels for {shot}...")
         self._clear_reel_table()
-        self.plate_detail.clear()
         self._reels = []
         self._reel_thread = QtCore.QThread(self)
         self._reel_worker = ReelLoadWorker(self.config_edit.text().strip() or str(default_config_path()), shot)
@@ -510,23 +595,77 @@ class MainWindow(QtWidgets.QMainWindow):
         return reel if isinstance(reel, dict) else None
 
     def _reel_selection_changed(self) -> None:
-        reel = self._selected_reel()
-        if not isinstance(reel, dict):
-            self.plate_detail.clear()
-            return
-        plate = self._reel_path_value(reel, "_resolved_plate_path", self._plate_path_field)
-        stmap = self._reel_path_value(reel, "_resolved_stmap_path", self._stmap_field)
-        self.plate_detail.setPlainText(f"Selected reel: {reel.get('code') or ''}\nPlate: {plate or 'Missing'}\nSTMap: {stmap or 'Missing'}")
+        return
 
-    def _start_build(self) -> None:
+    def _queue_key(self, shot: str, reel: str) -> tuple[str, str]:
+        return shot, reel
+
+    def _add_selected_to_queue(self) -> None:
         shot = self.shot_combo.currentText().strip()
-        if not shot:
+        reel_data = self._selected_reel()
+        reel = str(reel_data.get("code") or "") if isinstance(reel_data, dict) else ""
+        if not shot or not reel:
+            self.status_label.setText("Select a shot and reel before adding to queue.")
+            return
+        key = self._queue_key(shot, reel)
+        if any(self._queue_key(item["shot"], item["reel"]) == key for item in self._deadline_queue):
+            self.status_label.setText("Selected reel is already in the queue.")
+            return
+        plate = self._reel_path_value(reel_data, "_resolved_plate_path", self._plate_path_field) if isinstance(reel_data, dict) else ""
+        self._deadline_queue.append({"shot": shot, "reel": reel, "plate": plate})
+        self._refresh_queue_table()
+        self.status_label.setText(f"Queued {shot} / {reel}.")
+        self._update_action_buttons()
+
+    def _remove_selected_queue_item(self) -> None:
+        row = self.queue_table.currentRow()
+        if row < 0 or row >= len(self._deadline_queue):
+            return
+        removed = self._deadline_queue.pop(row)
+        self._refresh_queue_table()
+        self.status_label.setText(f"Removed {removed['shot']} / {removed['reel']}.")
+        self._update_action_buttons()
+
+    def _clear_deadline_queue(self) -> None:
+        self._deadline_queue = []
+        self._refresh_queue_table()
+        self.status_label.setText("Deadline queue cleared.")
+        self._update_action_buttons()
+
+    def _refresh_queue_table(self) -> None:
+        self.queue_table.clearContents()
+        self.queue_table.setRowCount(len(self._deadline_queue))
+        for row, item_data in enumerate(self._deadline_queue):
+            values = (
+                str(item_data.get("shot") or ""),
+                str(item_data.get("reel") or ""),
+                Path(str(item_data.get("plate") or "")).name if item_data.get("plate") else "",
+            )
+            for column, value in enumerate(values):
+                table_item = QtWidgets.QTableWidgetItem(value)
+                table_item.setToolTip(str(item_data.get("plate") or value))
+                self.queue_table.setItem(row, column, table_item)
+
+    def _update_action_buttons(self) -> None:
+        if hasattr(self, "local_render_button"):
+            self.local_render_button.setEnabled(len(self._deadline_queue) <= 1)
+
+    def _submit_to_deadline(self) -> None:
+        self._start_build("deadline")
+
+    def _render_locally(self) -> None:
+        self._start_build("local")
+
+    def _start_build(self, render_target: str) -> None:
+        using_deadline_queue = render_target == "deadline" and bool(self._deadline_queue)
+        shot = self.shot_combo.currentText().strip()
+        if not shot and not using_deadline_queue:
             self.status_label.setText("Shot is required.")
             self.shot_combo.setFocus()
             return
         reel_data = self._selected_reel()
         reel = str(reel_data.get("code") or "") if isinstance(reel_data, dict) else ""
-        if not reel:
+        if not reel and not using_deadline_queue:
             self.status_label.setText("Reel / plate is required.")
             self.reel_table.setFocus()
             return
@@ -538,19 +677,32 @@ class MainWindow(QtWidgets.QMainWindow):
             self.status_label.setText("Select at least one output.")
             return
 
+        self._active_render_target = render_target
         self.log_edit.clear()
         self.status_label.setText("Working...")
-        self.build_button.setEnabled(False)
+        self.deadline_button.setEnabled(False)
+        self.local_render_button.setEnabled(False)
+        self.add_queue_button.setEnabled(False)
+        self.remove_queue_button.setEnabled(False)
+        self.clear_queue_button.setEnabled(False)
 
         self._thread = QtCore.QThread(self)
-        self._worker = JobWorker(
-            config_path=self.config_edit.text().strip() or str(default_config_path()),
-            shot=shot,
-            reel=reel,
-            colorspace=self.colorspace_combo.currentText(),
-            outputs=outputs,
-            render_target="deadline" if self.deadline_radio.isChecked() else "local",
-        )
+        if using_deadline_queue:
+            self._worker = QueueJobWorker(
+                config_path=self.config_edit.text().strip() or str(default_config_path()),
+                queue_items=list(self._deadline_queue),
+                colorspace=self.colorspace_combo.currentText(),
+                outputs=outputs,
+            )
+        else:
+            self._worker = SingleJobWorker(
+                config_path=self.config_edit.text().strip() or str(default_config_path()),
+                shot=shot,
+                reel=reel,
+                colorspace=self.colorspace_combo.currentText(),
+                outputs=outputs,
+                render_target=render_target,
+            )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.log.connect(self._append_log)
@@ -568,7 +720,15 @@ class MainWindow(QtWidgets.QMainWindow):
     @QtCore.Slot(bool, str)
     def _finish_build(self, success: bool, message: str) -> None:
         self.status_label.setText(message)
-        self.build_button.setEnabled(True)
+        self.deadline_button.setEnabled(True)
+        self.local_render_button.setEnabled(len(self._deadline_queue) <= 1)
+        self.add_queue_button.setEnabled(True)
+        self.remove_queue_button.setEnabled(True)
+        self.clear_queue_button.setEnabled(True)
+
+        if success and self._active_render_target == "deadline" and self._deadline_queue:
+            self._clear_deadline_queue()
+        self._active_render_target = ""
 
         if not success:
             QtWidgets.QMessageBox.warning(self, "Create Undist Plate", message)
