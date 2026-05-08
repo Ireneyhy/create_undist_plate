@@ -11,18 +11,42 @@ from typing import Any
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Execute one undistortion job inside Nuke.")
+    parser = argparse.ArgumentParser(description="Prepare or execute one undistortion job inside Nuke.")
     parser.add_argument("--job-json", required=True)
+    parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
 
-    job = json.loads(Path(args.job_json).read_text(encoding="utf-8"))
-    execute_job(job)
+    job_path = Path(args.job_json)
+    job = json.loads(job_path.read_text(encoding="utf-8"))
+    if args.prepare_only:
+        prepare_job(job, job_path)
+    else:
+        execute_job(job)
     return 0
+
+
+def prepare_job(job: dict, job_path: Path | None = None) -> None:
+    import nuke  # type: ignore
+
+    output_paths, first, last = _prepare_scene(nuke, job, render_sidecars=True)
+    if job_path is not None:
+        _write_prepared_job_json(job_path, job, output_paths, first, last)
+    _write_completion_marker(job, output_paths, status="prepared")
+    _hard_exit_after_success(0)
 
 
 def execute_job(job: dict) -> None:
     import nuke  # type: ignore
 
+    output_paths, first, last = _prepare_scene(nuke, job, render_sidecars=True)
+    for node_name in _sequence_write_nodes(job):
+        nuke.execute(node_name, first, last)
+
+    _write_completion_marker(job, output_paths, status="complete")
+    _hard_exit_after_success(0)
+
+
+def _prepare_scene(nuke, job: dict, render_sidecars: bool) -> tuple[dict, int, int]:
     studio_nuke_function = _load_studio_nuke_function(job)
     _set_template_environment(job, studio_nuke_function)
 
@@ -49,26 +73,14 @@ def execute_job(job: dict) -> None:
     job["resolution"] = resolution
     _set_resolution_environment(resolution)
     output_paths = _resolve_resolution_tokens(job["output_paths"], resolution)
+    job["output_paths"] = output_paths
+    job["render_frame_range"] = {"first": first, "last": last}
+    job["render_write_nodes"] = _sequence_write_nodes(job)
 
-    render_nodes: list[tuple[str, int, int]] = []
     if "exr" in output_paths:
-        _set_write_node(
-            nuke,
-            nodes["write_exr"],
-            output_paths["exr"],
-            "exr",
-            studio_nuke_function,
-        )
-        render_nodes.append((nodes["write_exr"], first, last))
+        _set_write_node(nuke, nodes["write_exr"], output_paths["exr"], "exr", studio_nuke_function)
     if "jpg" in output_paths:
-        _set_write_node(
-            nuke,
-            nodes["write_jpg"],
-            output_paths["jpg"],
-            "jpeg",
-            studio_nuke_function,
-        )
-        render_nodes.append((nodes["write_jpg"], first, last))
+        _set_write_node(nuke, nodes["write_jpg"], output_paths["jpg"], "jpeg", studio_nuke_function)
     if "thumbnail" in output_paths:
         _set_write_node(
             nuke,
@@ -77,31 +89,46 @@ def execute_job(job: dict) -> None:
             "jpeg",
             studio_nuke_function,
         )
-        render_nodes.append((nodes["write_thumbnail"], first, first))
 
     if "txt" in output_paths:
         _write_metadata_text(job, output_paths["txt"], resolution)
+    if render_sidecars and "thumbnail" in output_paths:
+        nuke.execute(nodes["write_thumbnail"], first, first)
 
     nuke.scriptSaveAs(job["nuke_script_path"], overwrite=1)
-    for node_name, render_first, render_last in render_nodes:
-        nuke.execute(node_name, render_first, render_last)
-
-    _write_completion_marker(job, output_paths)
-    _hard_exit_after_success(0)
+    return output_paths, first, last
 
 
-def _write_completion_marker(job: dict, output_paths: dict) -> None:
+def _write_prepared_job_json(job_path: Path, job: dict, output_paths: dict, first: int, last: int) -> None:
+    job["output_paths"] = output_paths
+    job["render_frame_range"] = {"first": first, "last": last}
+    job["render_write_nodes"] = _sequence_write_nodes(job)
+    job_path.write_text(json.dumps(job, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _write_completion_marker(job: dict, output_paths: dict, status: str) -> None:
     marker_path = str(job.get("completion_marker_path") or "").strip()
     if not marker_path:
         return
     payload = {
-        "status": "complete",
+        "status": status,
         "job_json_path": job.get("job_json_path", ""),
         "nuke_script_path": job.get("nuke_script_path", ""),
         "output_paths": output_paths,
     }
     Path(marker_path).parent.mkdir(parents=True, exist_ok=True)
     Path(marker_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _sequence_write_nodes(job: dict) -> list[str]:
+    nodes = job.get("node_names", {})
+    output_paths = job.get("output_paths", {})
+    write_nodes = []
+    if "exr" in output_paths and nodes.get("write_exr"):
+        write_nodes.append(str(nodes["write_exr"]))
+    if "jpg" in output_paths and nodes.get("write_jpg"):
+        write_nodes.append(str(nodes["write_jpg"]))
+    return write_nodes
 
 
 def _set_read_node(nuke, node_name: str, file_path: str, **kwargs):

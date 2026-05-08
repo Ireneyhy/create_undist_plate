@@ -29,8 +29,23 @@ class NukeRunner:
         self.config = config
 
     def run(self, job_json: Path) -> RunResult:
-        command = self._nuke_command(job_json)
+        prepare_result = self.prepare_scene(job_json)
+        if prepare_result.returncode != 0:
+            return prepare_result
+
+        job = self._read_job(job_json)
+        write_nodes = _sequence_write_nodes(job)
+        if not write_nodes:
+            return prepare_result
+
+        command = self._nuke_scene_render_command(job, write_nodes)
         print("COMMAND:", " ".join(command))
+        completed = subprocess.run(command, check=False)
+        return RunResult(completed.returncode, command)
+
+    def prepare_scene(self, job_json: Path) -> RunResult:
+        command = self._nuke_prepare_command(job_json)
+        print("PREPARE:", " ".join(command))
 
         nuke_executable = command[0]
         if not self._is_executable_available(nuke_executable):
@@ -40,10 +55,10 @@ class NukeRunner:
 
         completed = subprocess.run(command, check=False)
         returncode = completed.returncode
-        if returncode != 0 and self._job_completed(job_json):
+        if returncode != 0 and self._job_marker_status(job_json) in {"prepared", "complete"}:
             print(
-                f"WARNING: Nuke exited with {returncode} after writing the completion marker; "
-                "treating the render as successful."
+                f"WARNING: Nuke exited with {returncode} after writing the prepare marker; "
+                "treating the prepare step as successful."
             )
             returncode = 0
         return RunResult(returncode, command)
@@ -53,14 +68,29 @@ class NukeRunner:
         if not command_path:
             raise FileNotFoundError("deadlinecommand not found. Check DEADLINE_PATH or PATH.")
 
-        job = json.loads(Path(job_json).read_text(encoding="utf-8"))
+        prepare_result = self.prepare_scene(job_json)
+        if prepare_result.returncode != 0:
+            return DeadlineSubmitResult(
+                prepare_result.returncode,
+                prepare_result.command,
+                "Prepare scene failed; Deadline job was not submitted.",
+            )
+
+        job = self._read_job(job_json)
+        write_nodes = _sequence_write_nodes(job)
+        if not write_nodes:
+            return DeadlineSubmitResult(
+                0,
+                prepare_result.command,
+                "Prepared scene and sidecar outputs locally; no EXR/JPG sequence render was requested.",
+            )
+
         submit_dir = Path(job_json).parent / "_deadline"
         submit_dir.mkdir(parents=True, exist_ok=True)
         job_info = submit_dir / f"{Path(job_json).stem}.deadline.job"
         plugin_info = submit_dir / f"{Path(job_json).stem}.deadline.plugin"
-        script_file = submit_dir / f"{Path(job_json).stem}.deadline_nuke_script.py"
 
-        self._write_deadline_info_files(job, job_info, plugin_info, script_file, job_json)
+        self._write_deadline_info_files(job, job_info, plugin_info, write_nodes)
 
         command = [command_path, str(job_info), str(plugin_info)]
         print("DEADLINE:", " ".join(command))
@@ -75,59 +105,51 @@ class NukeRunner:
             self._parse_deadline_job_id(output),
         )
 
-    def _nuke_command(self, job_json: Path) -> list[str]:
+    def _nuke_prepare_command(self, job_json: Path) -> list[str]:
         nuke_executable = self._resolve_nuke_executable()
         driver = str(self.config["nuke_driver"])
-        return [nuke_executable, "-t", driver, "--job-json", str(job_json)]
+        return [nuke_executable, "-t", driver, "--job-json", str(job_json), "--prepare-only"]
+
+    def _nuke_scene_render_command(self, job: dict, write_nodes: list[str]) -> list[str]:
+        nuke_executable = self._resolve_nuke_executable()
+        first, last = _render_frame_range(job)
+        return [
+            nuke_executable,
+            "-x",
+            "-F",
+            f"{first}-{last}",
+            "-X",
+            ",".join(write_nodes),
+            str(job["nuke_script_path"]),
+        ]
 
     def _write_deadline_info_files(
         self,
         job: dict,
         job_info: Path,
         plugin_info: Path,
-        script_file: Path,
-        job_json: Path,
+        write_nodes: list[str],
     ) -> None:
         job_name = f"Undist {job.get('shot', '')} {job.get('plate_name', '')} {job.get('version', '')}".strip()
-        pool = os.getenv("K_SG_KSN_PROJECT_TYPE", "").strip().lower()
+        group = os.getenv("K_SG_KSN_PROJECT_TYPE", "").strip().lower()
+        first, last = _render_frame_range(job)
 
         job_lines = [
             "Plugin=Nuke",
-            "Group=nuke",
             f"Name={job_name}",
-            "Frames=0",
+            f"Frames={first}-{last}",
         ]
-        if pool:
-            job_lines.append(f"Pool={pool}")
-
+        if group:
+            job_lines.append(f"Group={group}")
         job_info.write_text("\n".join(job_lines) + "\n", encoding="utf-8")
-
-        script_file.write_text(
-            "\n".join(
-                [
-                    "from pathlib import Path",
-                    "import importlib.util",
-                    "import json",
-                    f"driver_path = Path({str(self.config['nuke_driver'])!r})",
-                    "spec = importlib.util.spec_from_file_location('_undist_nuke_driver', driver_path)",
-                    "module = importlib.util.module_from_spec(spec)",
-                    "spec.loader.exec_module(module)",
-                    f"job = json.loads(Path({str(job_json)!r}).read_text(encoding='utf-8'))",
-                    "module.execute_job(job)",
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
-        )
 
         plugin_info.write_text(
             "\n".join(
                 [
-                    f"SceneFile={job.get('nuke_template', '')}",
+                    f"SceneFile={job.get('nuke_script_path', '')}",
                     f"Version={self._deadline_nuke_version()}",
                     "BatchMode=True",
-                    "ScriptJob=True",
-                    f"ScriptFilename={script_file}",
+                    f"WriteNode={','.join(write_nodes)}",
                 ]
             )
             + "\n",
@@ -157,7 +179,7 @@ class NukeRunner:
         return configured
 
     def _is_executable_available(self, executable: str) -> bool:
-        if "/" in executable:
+        if "/" in executable or "\\" in executable:
             return Path(executable).exists()
         return shutil.which(executable) is not None
 
@@ -169,37 +191,53 @@ class NukeRunner:
                 return line.split(":", 1)[1].strip()
         return None
 
-    def _job_completed(self, job_json: Path) -> bool:
+    def _read_job(self, job_json: Path) -> dict:
+        return json.loads(Path(job_json).read_text(encoding="utf-8"))
+
+    def _job_marker_status(self, job_json: Path) -> str:
         try:
-            job = json.loads(Path(job_json).read_text(encoding="utf-8"))
+            job = self._read_job(job_json)
         except Exception:
-            return False
+            return ""
 
         marker_path = str(job.get("completion_marker_path") or "").strip()
         if not marker_path or not Path(marker_path).exists():
-            return False
+            return ""
 
         try:
             marker = json.loads(Path(marker_path).read_text(encoding="utf-8"))
         except Exception:
-            return False
-        return marker.get("status") == "complete"
+            return ""
+        return str(marker.get("status") or "")
 
 
-def _first_output_directory(job: dict) -> str:
-    for key in ("exr", "jpg", "thumbnail", "txt"):
-        path = job.get("output_paths", {}).get(key)
-        if path:
-            return str(Path(str(path).replace("{Resolution_WxH}", "Resolution_WxH")).parent)
-    return str(Path(job.get("job_json_path", ".")).parent)
+def _sequence_write_nodes(job: dict) -> list[str]:
+    if isinstance(job.get("render_write_nodes"), list):
+        return [str(node) for node in job["render_write_nodes"] if str(node)]
+
+    nodes = job.get("node_names", {})
+    output_paths = job.get("output_paths", {})
+    write_nodes = []
+    if "exr" in output_paths and nodes.get("write_exr"):
+        write_nodes.append(str(nodes["write_exr"]))
+    if "jpg" in output_paths and nodes.get("write_jpg"):
+        write_nodes.append(str(nodes["write_jpg"]))
+    return write_nodes
 
 
-def _quote_command_args(args: list[str]) -> str:
-    quoted = []
-    for arg in args:
-        text = str(arg)
-        if any(char.isspace() for char in text):
-            quoted.append('"' + text.replace('"', '\\"') + '"')
-        else:
-            quoted.append(text)
-    return " ".join(quoted)
+def _render_frame_range(job: dict) -> tuple[int, int]:
+    render_range = job.get("render_frame_range")
+    if isinstance(render_range, dict):
+        first = render_range.get("first")
+        last = render_range.get("last")
+        if first is not None and last is not None:
+            return int(first), int(last)
+
+    plate_range = job.get("plate", {}).get("frame_range")
+    if isinstance(plate_range, dict):
+        first = plate_range.get("first")
+        last = plate_range.get("last")
+        if first is not None and last is not None:
+            return int(first), int(last)
+
+    raise ValueError("Prepared job is missing render_frame_range.")

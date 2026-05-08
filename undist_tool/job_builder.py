@@ -77,7 +77,6 @@ class JobBuilder:
         path = Path(job.job_json_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         Path(job.nuke_script_path).parent.mkdir(parents=True, exist_ok=True)
-        self._write_metadata_text(job)
 
         path.write_text(
             json.dumps(asdict(job), indent=2, sort_keys=True),
