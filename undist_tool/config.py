@@ -28,6 +28,14 @@ REQUIRED_NODE_NAME_KEYS = (
     "write_jpg",
     "write_thumbnail",
 )
+DEFAULT_OUTPUT_TEMPLATES = {
+    "exr": "{output_root}/{shot}/EXR/{plate_name}_undist_{version}/{resolution}/{plate_name}_undist_{version}.%08d.exr",
+    "jpg": "{output_root}/{shot}/JPEG/{plate_name}_undist_{version}/{resolution}/{plate_name}_undist_{version}.%08d.jpg",
+    "thumbnail": "{output_root}/{shot}/Thmb/{plate_name}_thmb.jpg",
+    "txt": "{output_root}/{shot}/{plate_name}_undist_{version}.txt",
+    "nk": "{output_root}/nk/{shot}_{plate_name}_undist_{version}.nk",
+    "job_json": "{tool_root}/_logs/{shot}_{plate_name}_undist_{version}.job.json",
+}
 
 
 def tool_root() -> Path:
@@ -35,9 +43,10 @@ def tool_root() -> Path:
 
 
 def default_config_path() -> Path:
-    project_code = os.getenv("K_PRJ_CODE", "").strip().lower()
-    filename = f"{project_code}_config.yaml" if project_code else "_config.yaml"
-    return tool_root() / "show_configs" / filename
+    k_show = os.getenv("K_SHOW", "").strip()
+    if k_show:
+        return Path(k_show) / "Tools" / "config" / "create_undist_plate_config.yaml"
+    return Path("config.yaml")
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -150,6 +159,9 @@ def _set_derived_config_values(config: dict[str, Any], path: Path) -> None:
     config["use_studio_path_mappings"] = True
     config["nuke_driver"] = str(Path(__file__).resolve().with_name("nuke_driver.py"))
     config["plate_colorspace"] = "ACES2065-1"
+    templates = dict(DEFAULT_OUTPUT_TEMPLATES)
+    templates.update(config.get("output_templates") or {})
+    config["output_templates"] = templates
     config["studio_nuke_include_path"] = (
         str(Path(k_tools_root) / "app" / "nuke" / "plugins" / "studio" / "Python" / "_include")
         if k_tools_root

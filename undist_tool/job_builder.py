@@ -22,37 +22,32 @@ class JobBuilder:
         plate_name = derive_plate_name(plate_data.plate_path)
         resolution = RESOLUTION_TOKEN
         resolved_version = version or self._next_version(output_root, shot_dir, plate_name)
+        template_values = {
+            "k_show": str(self.config["k_show"]),
+            "output_root": str(output_root),
+            "tool_root": str(self.config.get("_tool_root", ".")),
+            "shot": shot_dir,
+            "shot_output_code": shot_dir,
+            "reel": plate_data.reel,
+            "plate_name": plate_name,
+            "version": resolved_version,
+            "version_number": resolved_version[1:] if resolved_version.startswith("v") else resolved_version,
+            "resolution": resolution,
+            "Resolution_WxH": resolution,
+        }
 
         output_paths: dict[str, str] = {}
         if "exr" in outputs:
-            output_paths["exr"] = str(
-                output_root
-                / shot_dir
-                / "EXR"
-                / f"{plate_name}_undist_{resolved_version}"
-                / resolution
-                / f"{plate_name}_undist_{resolved_version}.%08d.exr"
-            )
+            output_paths["exr"] = self._format_output_template("exr", template_values)
         if "jpg" in outputs or "jpeg" in outputs:
-            output_paths["jpg"] = str(
-                output_root
-                / shot_dir
-                / "JPEG"
-                / f"{plate_name}_undist_{resolved_version}"
-                / resolution
-                / f"{plate_name}_undist_{resolved_version}.%08d.jpg"
-            )
+            output_paths["jpg"] = self._format_output_template("jpg", template_values)
         if "thumbnail" in outputs or "thmb" in outputs:
-            output_paths["thumbnail"] = str(output_root / shot_dir / "Thmb" / f"{plate_name}_thmb.jpg")
+            output_paths["thumbnail"] = self._format_output_template("thumbnail", template_values)
         if "txt" in outputs or "text" in outputs:
-            output_paths["txt"] = str(output_root / shot_dir / f"{plate_name}_undist_{resolved_version}.txt")
+            output_paths["txt"] = self._format_output_template("txt", template_values)
 
-        nk_path = output_root / "nk" / f"{plate_data.shot}_{plate_name}_undist_{resolved_version}.nk"
-        job_json_path = (
-            Path(self.config.get("_tool_root", "."))
-            / "_logs"
-            / f"{shot_dir}_{plate_name}_undist_{resolved_version}.job.json"
-        )
+        nk_path = Path(self._format_output_template("nk", template_values))
+        job_json_path = Path(self._format_output_template("job_json", template_values))
         completion_marker_path = job_json_path.with_suffix(".done.json")
 
         return UndistJob(
@@ -72,6 +67,16 @@ class JobBuilder:
             job_json_path=str(job_json_path),
             completion_marker_path=str(completion_marker_path),
         )
+
+    def _format_output_template(self, key: str, values: dict[str, str]) -> str:
+        templates = self.config.get("output_templates") or {}
+        template = str(templates.get(key) or "")
+        if not template:
+            raise ValueError(f"Missing output_templates.{key} in config.")
+        try:
+            return template.format(**values)
+        except KeyError as exc:
+            raise ValueError(f"Unknown placeholder in output_templates.{key}: {exc}") from exc
 
     def write_job(self, job: UndistJob) -> Path:
         path = Path(job.job_json_path)

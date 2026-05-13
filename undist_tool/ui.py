@@ -5,10 +5,10 @@ import traceback
 from pathlib import Path
 
 try:
-    from PySide6 import QtCore, QtWidgets
+    from PySide6 import QtCore, QtGui, QtWidgets
 except ImportError:
     try:
-        from PySide2 import QtCore, QtWidgets
+        from PySide2 import QtCore, QtGui, QtWidgets
     except ImportError as exc:
         raise ImportError("Install PySide6 or PySide2 to run the UI.") from exc
 
@@ -98,11 +98,11 @@ class SingleJobWorker(QtCore.QObject):
     @QtCore.Slot()
     def run(self) -> None:
         try:
-            self.log.emit(f"Loading config: {self.config_path}")
+            self.log.emit(f"設定を読み込み中: {self.config_path}")
             config = load_config(Path(self.config_path))
             config["plate_colorspace"] = self.colorspace
 
-            self.log.emit(f"Fetching plate data for {self.shot}")
+            self.log.emit(f"プレート情報を取得中: {self.shot}")
             client = ShotgunFunctionFlowPTClient(config=config)
             plate_data = client.get_plate_data(self.shot, self.reel or None)
             self._log_plate_data(plate_data)
@@ -113,10 +113,10 @@ class SingleJobWorker(QtCore.QObject):
                 for message in validation.messages:
                     self.log.emit(f"{message.level}: {message.message}")
             else:
-                self.log.emit("VALIDATION: OK")
+                self.log.emit("検証: OK")
 
             if validation.has_errors:
-                self.finished.emit(False, "Validation failed.")
+                self.finished.emit(False, "検証に失敗しました。")
                 return
 
             builder = JobBuilder(config)
@@ -126,47 +126,47 @@ class SingleJobWorker(QtCore.QObject):
                 outputs=self.outputs,
             )
             job_json = builder.write_job(job)
-            self.log.emit(f"Wrote job JSON: {job_json}")
+            self.log.emit(f"ジョブJSONを書き出しました: {job_json}")
             for label, path in job.output_paths.items():
                 self.log.emit(f"{label.upper()}: {path}")
             self.log.emit(f"NK: {job.nuke_script_path}")
 
             runner = NukeRunner(config)
             if self.render_target == "deadline":
-                self.log.emit("Submitting to Deadline")
+                self.log.emit("Deadlineへ送信中")
                 result = runner.submit_to_deadline(job_json)
                 self.log.emit("DEADLINE: " + " ".join(result.command))
                 if result.output:
                     self.log.emit(result.output.rstrip())
                 if result.returncode != 0:
-                    self.finished.emit(False, f"Deadline submission failed with exit code {result.returncode}.")
+                    self.finished.emit(False, f"Deadline送信に失敗しました。終了コード: {result.returncode}")
                     return
                 suffix = f" Job ID: {result.job_id}" if result.job_id else ""
-                self.finished.emit(True, "Submitted to Deadline." + suffix)
+                self.finished.emit(True, "Deadlineへ送信しました。" + suffix)
             else:
-                self.log.emit("Starting local Nuke render")
+                self.log.emit("ローカルNukeレンダーを開始")
                 result = runner.run(job_json)
                 self.log.emit("COMMAND: " + " ".join(result.command))
                 if result.returncode != 0:
-                    self.finished.emit(False, f"Nuke failed with exit code {result.returncode}.")
+                    self.finished.emit(False, f"Nukeが失敗しました。終了コード: {result.returncode}")
                     return
-                self.finished.emit(True, "Local Nuke render finished.")
+                self.finished.emit(True, "ローカルNukeレンダーが完了しました。")
         except Exception as exc:
             self.log.emit(traceback.format_exc())
             self.finished.emit(False, str(exc))
 
     def _log_plate_data(self, plate_data: PlateData) -> None:
-        self.log.emit(f"Plate: {plate_data.plate_path}")
+        self.log.emit(f"プレート: {plate_data.plate_path}")
         self.log.emit(f"STMap: {plate_data.stmap_path}")
-        self.log.emit(f"Plate Colorspace: {plate_data.colorspace}")
+        self.log.emit(f"プレートカラースペース: {plate_data.colorspace}")
         if plate_data.frame_range:
             self.log.emit(
-                f"Frame range: {plate_data.frame_range.first}-{plate_data.frame_range.last}"
+                f"フレーム範囲: {plate_data.frame_range.first}-{plate_data.frame_range.last}"
             )
         if plate_data.width and plate_data.height:
-            self.log.emit(f"Resolution: {plate_data.width}x{plate_data.height}")
+            self.log.emit(f"解像度: {plate_data.width}x{plate_data.height}")
         if plate_data.tc_in or plate_data.tc_out:
-            self.log.emit(f"Timecode: {plate_data.tc_in or ''}-{plate_data.tc_out or ''}")
+            self.log.emit(f"タイムコード: {plate_data.tc_in or ''}-{plate_data.tc_out or ''}")
 
 
 class QueueJobWorker(QtCore.QObject):
@@ -202,37 +202,37 @@ class QueueJobWorker(QtCore.QObject):
                 shot = str(item.get("shot") or "")
                 reel = str(item.get("reel") or "")
                 label = f"{shot} / {reel}"
-                self.log.emit(f"[{index}/{len(self.queue_items)}] Fetching {label}")
+                self.log.emit(f"[{index}/{len(self.queue_items)}] 取得中: {label}")
                 try:
                     plate_data = client.get_plate_data(shot, reel or None)
                     validation = validator.validate(plate_data, outputs=self.outputs)
                     for message in validation.messages:
                         self.log.emit(f"{label}: {message.level}: {message.message}")
                     if validation.has_errors:
-                        failures.append(f"{label}: validation failed")
+                        failures.append(f"{label}: 検証に失敗")
                         continue
 
                     job = builder.build(plate_data, version=None, outputs=self.outputs)
                     job_json = builder.write_job(job)
-                    self.log.emit(f"{label}: wrote job JSON {job_json}")
+                    self.log.emit(f"{label}: ジョブJSONを書き出しました {job_json}")
                     result = runner.submit_to_deadline(job_json)
                     self.log.emit(f"{label}: DEADLINE {' '.join(result.command)}")
                     if result.output:
                         self.log.emit(result.output.rstrip())
                     if result.returncode != 0:
-                        failures.append(f"{label}: Deadline submission failed with exit code {result.returncode}")
+                        failures.append(f"{label}: Deadline送信に失敗しました。終了コード: {result.returncode}")
                         continue
                     submitted += 1
                     suffix = f" ({result.job_id})" if result.job_id else ""
-                    self.log.emit(f"{label}: submitted{suffix}")
+                    self.log.emit(f"{label}: 送信しました{suffix}")
                 except Exception as exc:
                     self.log.emit(traceback.format_exc())
                     failures.append(f"{label}: {exc}")
 
             if failures:
-                self.finished.emit(False, f"Submitted {submitted}/{len(self.queue_items)} Deadline jobs. Failures: {len(failures)}")
+                self.finished.emit(False, f"Deadlineジョブ {submitted}/{len(self.queue_items)} 件を送信しました。失敗: {len(failures)} 件")
             else:
-                self.finished.emit(True, f"Submitted {submitted} Deadline jobs.")
+                self.finished.emit(True, f"Deadlineジョブを {submitted} 件送信しました。")
         except Exception as exc:
             self.log.emit(traceback.format_exc())
             self.finished.emit(False, str(exc))
@@ -276,11 +276,11 @@ class MainWindow(QtWidgets.QMainWindow):
         resolved_default_config = default_config or str(default_config_path())
         self.config_edit = QtWidgets.QLineEdit(resolved_default_config)
         self.config_edit.setPlaceholderText(str(default_config_path()))
-        browse_button = QtWidgets.QPushButton("Browse")
+        browse_button = QtWidgets.QPushButton("参照")
         browse_button.clicked.connect(self._browse_config)
-        reload_button = QtWidgets.QPushButton("Reload ShotGrid")
+        reload_button = QtWidgets.QPushButton("ShotGrid再読み込み")
         reload_button.clicked.connect(self._load_shots)
-        config_row.addWidget(self._label("Config"), 0)
+        config_row.addWidget(self._label("設定"), 0)
         config_row.addWidget(self.config_edit, 1)
         config_row.addWidget(browse_button, 0)
         config_row.addWidget(reload_button, 0)
@@ -290,14 +290,18 @@ class MainWindow(QtWidgets.QMainWindow):
         input_grid.setHorizontalSpacing(12)
         input_grid.setVerticalSpacing(10)
         self.shot_search_edit = QtWidgets.QLineEdit()
-        self.shot_search_edit.setPlaceholderText("Filter shots")
+        self.shot_search_edit.setPlaceholderText("ショットを絞り込み")
         self.shot_search_edit.textChanged.connect(self._filter_shots)
         self.sequence_combo = QtWidgets.QComboBox()
+        self.sequence_combo.setMaxVisibleItems(14)
         self.sequence_combo.currentIndexChanged.connect(self._sequence_selection_changed)
         self.shot_combo = QtWidgets.QComboBox()
+        self.shot_combo.setMaxVisibleItems(18)
         self.shot_combo.currentIndexChanged.connect(self._shot_selection_changed)
+        self._configure_combo_scroll(self.sequence_combo)
+        self._configure_combo_scroll(self.shot_combo)
         self.reel_table = QtWidgets.QTableWidget(0, 3)
-        self.reel_table.setHorizontalHeaderLabels(["Reel", "Plate", "STMap"])
+        self.reel_table.setHorizontalHeaderLabels(["リール", "プレート", "STMap"])
         self.reel_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.reel_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.reel_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
@@ -312,13 +316,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.shot_search_edit.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         input_grid.setColumnStretch(0, 0)
         input_grid.setColumnStretch(1, 1)
-        input_grid.addWidget(self._label("Search"), 0, 0)
+        input_grid.addWidget(self._label("検索"), 0, 0)
         input_grid.addWidget(self.shot_search_edit, 0, 1)
         input_grid.addWidget(self._label("Sequence"), 1, 0)
         input_grid.addWidget(self.sequence_combo, 1, 1)
         input_grid.addWidget(self._label("Shot"), 2, 0)
         input_grid.addWidget(self.shot_combo, 2, 1)
-        input_grid.addWidget(self._label("Plate Colorspace"), 3, 0)
+        input_grid.addWidget(self._label("Plate colorspace"), 3, 0)
         input_grid.addWidget(self.colorspace_combo, 3, 1)
         form_layout.addLayout(input_grid)
 
@@ -342,7 +346,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.queue_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.queue_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.queue_table.verticalHeader().setVisible(False)
-        self.queue_table.setMaximumHeight(110)
+        self.queue_table.setMinimumHeight(190)
+        self.queue_table.setMaximumHeight(260)
         self.queue_table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
         self.queue_table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
         self.queue_table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
@@ -359,27 +364,40 @@ class MainWindow(QtWidgets.QMainWindow):
         form_layout.addLayout(queue_edit_row)
 
         outputs_row = QtWidgets.QHBoxLayout()
-        outputs_row.addWidget(self._label("Outputs"), 0)
+        outputs_row.addWidget(self._label("出力"), 0)
         self.output_checks: dict[str, QtWidgets.QCheckBox] = {}
         for output in OUTPUTS:
             checkbox = QtWidgets.QCheckBox(output.upper() if output != "thumbnail" else "Thumbnail")
             checkbox.setChecked(True)
+            checkbox.stateChanged.connect(self._refresh_output_preview)
             self.output_checks[output] = checkbox
             outputs_row.addWidget(checkbox, 0)
         outputs_row.addStretch(1)
         form_layout.addLayout(outputs_row)
 
+        self.output_table = QtWidgets.QTableWidget(0, 2)
+        self.output_table.setHorizontalHeaderLabels(["出力", "パス"])
+        self.output_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.output_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.output_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.output_table.verticalHeader().setVisible(False)
+        self.output_table.setMinimumHeight(116)
+        self.output_table.setMaximumHeight(160)
+        self.output_table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        self.output_table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
+        form_layout.addWidget(self.output_table)
+
         action_row = QtWidgets.QHBoxLayout()
         action_row.addStretch(1)
         self.deadline_button = QtWidgets.QPushButton("Submit to Deadline")
         self.deadline_button.clicked.connect(self._submit_to_deadline)
-        self.local_render_button = QtWidgets.QPushButton("Render Locally (1 job)")
+        self.local_render_button = QtWidgets.QPushButton("Local Render (1 item)")
         self.local_render_button.clicked.connect(self._render_locally)
         action_row.addWidget(self.deadline_button)
         action_row.addWidget(self.local_render_button)
         form_layout.addLayout(action_row)
 
-        self.status_label = QtWidgets.QLabel("Ready")
+        self.status_label = QtWidgets.QLabel("準備完了")
         self.status_label.setObjectName("StatusLabel")
         layout.addWidget(self.status_label)
 
@@ -402,10 +420,19 @@ class MainWindow(QtWidgets.QMainWindow):
             return no_wrap
         return QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap
 
+    def _scroll_bar_as_needed(self):
+        value = getattr(QtCore.Qt, "ScrollBarAsNeeded", None)
+        if value is not None:
+            return value
+        return QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded
+
+    def _configure_combo_scroll(self, combo: QtWidgets.QComboBox) -> None:
+        combo.view().setVerticalScrollBarPolicy(self._scroll_bar_as_needed())
+
     def _browse_config(self) -> None:
         path, _selected_filter = QtWidgets.QFileDialog.getOpenFileName(
             self,
-            "Select config",
+            "設定ファイルを選択",
             self.config_edit.text() or str(Path.cwd()),
             "YAML files (*.yaml *.yml);;All files (*)",
         )
@@ -416,7 +443,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _load_shots(self) -> None:
         if self._shot_thread is not None:
             return
-        self.status_label.setText("Loading ShotGrid shots...")
+        self.status_label.setText("ShotGridのショットを読み込み中...")
         self.sequence_combo.clear()
         self.shot_combo.clear()
         self._clear_reel_table()
@@ -448,11 +475,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self._shots = list(payload)
         self._populate_sequences()
         self._filter_shots(self.shot_search_edit.text())
-        self.status_label.setText(f"Loaded {len(self._shots)} shots.")
+        self.status_label.setText(f"ショットを {len(self._shots)} 件読み込みました。")
 
     @QtCore.Slot(str)
     def _shot_load_failed(self, message: str) -> None:
-        self.status_label.setText("ShotGrid shot load failed.")
+        self.status_label.setText("ShotGridのショット読み込みに失敗しました。")
         QtWidgets.QMessageBox.warning(self, "Create Undist Plate", message)
 
     def _clear_shot_thread(self) -> None:
@@ -463,7 +490,7 @@ class MainWindow(QtWidgets.QMainWindow):
         selected = self.sequence_combo.currentText()
         self.sequence_combo.blockSignals(True)
         self.sequence_combo.clear()
-        self.sequence_combo.addItem("All sequences", "")
+        self.sequence_combo.addItem("すべてのシーケンス", "")
         for sequence in self._sequences:
             code = self._sequence_code(sequence)
             if code:
@@ -512,13 +539,14 @@ class MainWindow(QtWidgets.QMainWindow):
         shot = self.shot_combo.currentText().strip()
         if index < 0 or not shot:
             self._clear_reel_table()
+            self._refresh_output_preview()
             return
         self._load_reels(shot)
 
     def _load_reels(self, shot: str) -> None:
         if self._reel_thread is not None:
             return
-        self.status_label.setText(f"Loading reels for {shot}...")
+        self.status_label.setText(f"{shot} のリールを読み込み中...")
         self._clear_reel_table()
         self._reels = []
         self._reel_thread = QtCore.QThread(self)
@@ -554,19 +582,22 @@ class MainWindow(QtWidgets.QMainWindow):
             for column, value in enumerate((code, plate, stmap)):
                 display = self._table_display_value(value, column > 0)
                 item = QtWidgets.QTableWidgetItem(display)
-                item.setToolTip(value or "Missing ShotGrid value")
+                item.setToolTip(value or "ShotGridの値がありません")
                 item.setData(QtCore.Qt.UserRole, reel)
+                self._style_missing_item(item, is_missing=(column > 0 and not value))
                 self.reel_table.setItem(row, column, item)
         self.reel_table.blockSignals(False)
         if self._reels:
             self.reel_table.selectRow(0)
         else:
             self._reel_selection_changed()
-        self.status_label.setText(f"Loaded {len(self._reels)} reels.")
+        self.status_label.setText(f"リールを {len(self._reels)} 件読み込みました。")
+        self._refresh_output_preview()
+        self._update_action_buttons()
 
     @QtCore.Slot(str)
     def _reel_load_failed(self, message: str) -> None:
-        self.status_label.setText("ShotGrid reel load failed.")
+        self.status_label.setText("ShotGridのリール読み込みに失敗しました。")
         QtWidgets.QMessageBox.warning(self, "Create Undist Plate", message)
 
     def _clear_reel_thread(self) -> None:
@@ -576,6 +607,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _clear_reel_table(self) -> None:
         self.reel_table.clearContents()
         self.reel_table.setRowCount(0)
+        self._refresh_output_preview()
+        self._update_action_buttons()
 
     def _reel_path_value(self, reel: dict, resolved_key: str, source_field: str) -> str:
         value = reel.get(resolved_key) or reel.get(source_field) or ""
@@ -583,7 +616,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _table_display_value(self, value: str, is_path: bool) -> str:
         if not value:
-            return "Missing" if is_path else ""
+            return "未設定" if is_path else ""
         return Path(value).name if is_path else value
 
     def _selected_reel(self) -> dict | None:
@@ -595,7 +628,76 @@ class MainWindow(QtWidgets.QMainWindow):
         return reel if isinstance(reel, dict) else None
 
     def _reel_selection_changed(self) -> None:
-        return
+        self._refresh_output_preview()
+        self._update_action_buttons()
+
+    def _selected_reel_has_required_paths(self) -> bool:
+        reel_data = self._selected_reel()
+        if not isinstance(reel_data, dict):
+            return False
+        plate = self._reel_path_value(reel_data, "_resolved_plate_path", self._plate_path_field)
+        stmap = self._reel_path_value(reel_data, "_resolved_stmap_path", self._stmap_field)
+        return bool(plate and stmap)
+
+    def _selected_outputs(self) -> list[str]:
+        return [
+            output for output, checkbox in self.output_checks.items() if checkbox.isChecked()
+        ]
+
+    def _refresh_output_preview(self) -> None:
+        if not hasattr(self, "output_table"):
+            return
+
+        self.output_table.clearContents()
+        self.output_table.clearSpans()
+        self.output_table.setRowCount(0)
+
+        outputs = self._selected_outputs() if hasattr(self, "output_checks") else []
+        if not outputs:
+            self._set_output_preview_message("出力が選択されていません。")
+            return
+
+        shot = self.shot_combo.currentText().strip() if hasattr(self, "shot_combo") else ""
+        reel_data = self._selected_reel() if hasattr(self, "reel_table") else None
+        if not shot or not isinstance(reel_data, dict):
+            self._set_output_preview_message("出力先を表示するにはショットとリールを選択してください。")
+            return
+
+        plate_path = self._reel_path_value(reel_data, "_resolved_plate_path", self._plate_path_field)
+        stmap_path = self._reel_path_value(reel_data, "_resolved_stmap_path", self._stmap_field)
+        reel = str(reel_data.get("code") or "")
+        if not plate_path:
+            self._set_output_preview_message("プレートパスが未設定のため、出力先を表示できません。")
+            return
+
+        try:
+            config = load_config(Path(self.config_edit.text().strip() or str(default_config_path())))
+            plate_data = PlateData(
+                shot=shot,
+                reel=reel,
+                plate_path=plate_path,
+                stmap_path=stmap_path,
+                colorspace=self.colorspace_combo.currentText(),
+            )
+            job = JobBuilder(config).build(plate_data, version=None, outputs=outputs)
+        except Exception as exc:
+            self._set_output_preview_message(f"出力先プレビューを表示できません: {exc}")
+            return
+
+        self.output_table.setRowCount(len(job.output_paths))
+        for row, (label, path) in enumerate(job.output_paths.items()):
+            label_item = QtWidgets.QTableWidgetItem(label.upper())
+            path_item = QtWidgets.QTableWidgetItem(path)
+            path_item.setToolTip(path)
+            self.output_table.setItem(row, 0, label_item)
+            self.output_table.setItem(row, 1, path_item)
+
+    def _set_output_preview_message(self, message: str) -> None:
+        self.output_table.setRowCount(1)
+        item = QtWidgets.QTableWidgetItem(message)
+        item.setToolTip(message)
+        self.output_table.setItem(0, 0, item)
+        self.output_table.setSpan(0, 0, 1, 2)
 
     def _queue_key(self, shot: str, reel: str) -> tuple[str, str]:
         return shot, reel
@@ -605,16 +707,19 @@ class MainWindow(QtWidgets.QMainWindow):
         reel_data = self._selected_reel()
         reel = str(reel_data.get("code") or "") if isinstance(reel_data, dict) else ""
         if not shot or not reel:
-            self.status_label.setText("Select a shot and reel before adding to queue.")
+            self.status_label.setText("キューに入れる前にショットとリールを選択してください。")
+            return
+        if not self._selected_reel_has_required_paths():
+            self.status_label.setText("キューに追加できません: プレートまたはSTMapが未設定です。")
             return
         key = self._queue_key(shot, reel)
         if any(self._queue_key(item["shot"], item["reel"]) == key for item in self._deadline_queue):
-            self.status_label.setText("Selected reel is already in the queue.")
+            self.status_label.setText("選択したリールはすでにキューに入っています。")
             return
         plate = self._reel_path_value(reel_data, "_resolved_plate_path", self._plate_path_field) if isinstance(reel_data, dict) else ""
         self._deadline_queue.append({"shot": shot, "reel": reel, "plate": plate})
         self._refresh_queue_table()
-        self.status_label.setText(f"Queued {shot} / {reel}.")
+        self.status_label.setText(f"{shot} / {reel} をキューに追加しました。")
         self._update_action_buttons()
 
     def _remove_selected_queue_item(self) -> None:
@@ -623,13 +728,13 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         removed = self._deadline_queue.pop(row)
         self._refresh_queue_table()
-        self.status_label.setText(f"Removed {removed['shot']} / {removed['reel']}.")
+        self.status_label.setText(f"{removed['shot']} / {removed['reel']} を削除しました。")
         self._update_action_buttons()
 
     def _clear_deadline_queue(self) -> None:
         self._deadline_queue = []
         self._refresh_queue_table()
-        self.status_label.setText("Deadline queue cleared.")
+        self.status_label.setText("Deadlineキューをクリアしました。")
         self._update_action_buttons()
 
     def _refresh_queue_table(self) -> None:
@@ -644,9 +749,18 @@ class MainWindow(QtWidgets.QMainWindow):
             for column, value in enumerate(values):
                 table_item = QtWidgets.QTableWidgetItem(value)
                 table_item.setToolTip(str(item_data.get("plate") or value))
+                self._style_missing_item(table_item, is_missing=(column == 2 and not value))
                 self.queue_table.setItem(row, column, table_item)
 
+    def _style_missing_item(self, item: QtWidgets.QTableWidgetItem, is_missing: bool) -> None:
+        if not is_missing:
+            return
+        item.setForeground(QtGui.QBrush(QtGui.QColor("#ffb86c")))
+        item.setBackground(QtGui.QBrush(QtGui.QColor("#3a2420")))
+
     def _update_action_buttons(self) -> None:
+        if hasattr(self, "add_queue_button"):
+            self.add_queue_button.setEnabled(self._selected_reel_has_required_paths())
         if hasattr(self, "local_render_button"):
             self.local_render_button.setEnabled(len(self._deadline_queue) <= 1)
 
@@ -660,13 +774,13 @@ class MainWindow(QtWidgets.QMainWindow):
         using_deadline_queue = render_target == "deadline" and bool(self._deadline_queue)
         shot = self.shot_combo.currentText().strip()
         if not shot and not using_deadline_queue:
-            self.status_label.setText("Shot is required.")
+            self.status_label.setText("ショットを選択してください。")
             self.shot_combo.setFocus()
             return
         reel_data = self._selected_reel()
         reel = str(reel_data.get("code") or "") if isinstance(reel_data, dict) else ""
         if not reel and not using_deadline_queue:
-            self.status_label.setText("Reel / plate is required.")
+            self.status_label.setText("リール / プレートを選択してください。")
             self.reel_table.setFocus()
             return
 
@@ -674,12 +788,12 @@ class MainWindow(QtWidgets.QMainWindow):
             output for output, checkbox in self.output_checks.items() if checkbox.isChecked()
         ]
         if not outputs:
-            self.status_label.setText("Select at least one output.")
+            self.status_label.setText("少なくとも1つの出力を選択してください。")
             return
 
         self._active_render_target = render_target
         self.log_edit.clear()
-        self.status_label.setText("Working...")
+        self.status_label.setText("処理中...")
         self.deadline_button.setEnabled(False)
         self.local_render_button.setEnabled(False)
         self.add_queue_button.setEnabled(False)
