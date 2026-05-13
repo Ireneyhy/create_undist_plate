@@ -10,6 +10,7 @@ from typing import Any
 
 from .models import FrameRange, PlateData
 from .path_utils import (
+    clean_path_text,
     ensure_pipeline_api_modules_path,
     infer_sequence_frame_range,
     infer_sequence_timecode_range,
@@ -167,9 +168,28 @@ class ShotgunFunctionFlowPTClient:
     def _resolve_stmap_field(self, reel_data: dict[str, Any]) -> str:
         return resolve_stmap_value(reel_data.get(self.stmap_field), self.config)
 
+    def _raw_field_text(self, reel_data: dict[str, Any], field: str) -> str:
+        value = reel_data.get(field)
+        if isinstance(value, dict):
+            for key in (
+                "local_path",
+                "local_path_linux",
+                "local_path_windows",
+                "local_path_mac",
+                "content",
+                "url",
+                "name",
+            ):
+                if value.get(key):
+                    return clean_path_text(str(value[key]))
+            return ""
+        return clean_path_text(str(value)) if value is not None else ""
+
     def _to_plate_data(self, shot_data: dict[str, Any], reel_data: dict[str, Any]) -> PlateData:
         resolved_plate_path = self._resolve_plate_field(reel_data)
         resolved_stmap_path = self._resolve_stmap_field(reel_data)
+        raw_plate_path = self._raw_field_text(reel_data, self.plate_path_field)
+        raw_stmap_path = self._raw_field_text(reel_data, self.stmap_field)
         source_frame_range = infer_sequence_frame_range(resolved_plate_path)
         source_timecode_range = infer_sequence_timecode_range(resolved_plate_path)
         frame_range = FrameRange(*source_frame_range) if source_frame_range else None
@@ -188,6 +208,10 @@ class ShotgunFunctionFlowPTClient:
             metadata={
                 "shot_id": shot_data.get("id"),
                 "reel_id": reel_data.get("id"),
+                "plate_path_field": self.plate_path_field,
+                "stmap_field": self.stmap_field,
+                "raw_plate_path": raw_plate_path,
+                "raw_stmap_path": raw_stmap_path,
             },
         )
 

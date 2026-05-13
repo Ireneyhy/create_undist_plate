@@ -17,6 +17,7 @@ from .flowpt_client import ShotgunFunctionFlowPTClient
 from .job_builder import JobBuilder
 from .models import PlateData
 from .nuke_runner import NukeRunner
+from .path_utils import has_plate_files
 from .validator import Validator
 
 
@@ -301,7 +302,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._configure_combo_scroll(self.sequence_combo)
         self._configure_combo_scroll(self.shot_combo)
         self.reel_table = QtWidgets.QTableWidget(0, 3)
-        self.reel_table.setHorizontalHeaderLabels(["リール", "プレート", "STMap"])
+        self.reel_table.setHorizontalHeaderLabels(["Reel", "Plate", "STMap"])
         self.reel_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.reel_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.reel_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
@@ -577,14 +578,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.reel_table.setRowCount(len(self._reels))
         for row, reel in enumerate(self._reels):
             code = str(reel.get("code") or "")
-            plate = self._reel_path_value(reel, "_resolved_plate_path", self._plate_path_field)
-            stmap = self._reel_path_value(reel, "_resolved_stmap_path", self._stmap_field)
-            for column, value in enumerate((code, plate, stmap)):
-                display = self._table_display_value(value, column > 0)
+            for column in range(3):
+                if column == 0:
+                    display = code
+                    tooltip = code
+                    state = "ok"
+                else:
+                    kind = "plate" if column == 1 else "stmap"
+                    display, tooltip, state = self._reel_path_display(reel, kind)
                 item = QtWidgets.QTableWidgetItem(display)
-                item.setToolTip(value or "ShotGridの値がありません")
+                item.setToolTip(tooltip)
                 item.setData(QtCore.Qt.UserRole, reel)
-                self._style_missing_item(item, is_missing=(column > 0 and not value))
+                self._style_path_state_item(item, state)
                 self.reel_table.setItem(row, column, item)
         self.reel_table.blockSignals(False)
         if self._reels:
@@ -611,8 +616,53 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_action_buttons()
 
     def _reel_path_value(self, reel: dict, resolved_key: str, source_field: str) -> str:
-        value = reel.get(resolved_key) or reel.get(source_field) or ""
+        value = reel.get(resolved_key) or ""
         return str(value) if value else ""
+
+    def _reel_source_value(self, reel: dict, source_field: str) -> str:
+        value = reel.get(source_field)
+        if isinstance(value, dict):
+            for key in (
+                "local_path",
+                "local_path_linux",
+                "local_path_windows",
+                "local_path_mac",
+                "content",
+                "url",
+                "name",
+            ):
+                if value.get(key):
+                    return str(value[key]).strip()
+            return ""
+        return str(value).strip() if value is not None else ""
+
+    def _reel_path_state(self, reel: dict, kind: str) -> tuple[str, str, str]:
+        if kind == "plate":
+            source = self._reel_source_value(reel, self._plate_path_field)
+            resolved = self._reel_path_value(reel, "_resolved_plate_path", self._plate_path_field)
+            exists = has_plate_files(resolved) if resolved else False
+            label = "プレート"
+        else:
+            source = self._reel_source_value(reel, self._stmap_field)
+            resolved = self._reel_path_value(reel, "_resolved_stmap_path", self._stmap_field)
+            exists = Path(resolved).exists() if resolved else False
+            label = "STMap"
+
+        if not source:
+            return source, resolved, "missing_shotgrid"
+        if not resolved or not exists:
+            return source, resolved, "missing_path"
+        return source, resolved, "ok"
+
+    def _reel_path_display(self, reel: dict, kind: str) -> tuple[str, str, str]:
+        source, resolved, state = self._reel_path_state(reel, kind)
+        label = "プレート" if kind == "plate" else "STMap"
+        if state == "missing_shotgrid":
+            return "SG未設定", f"{label}のShotGrid値が未設定です。", state
+        if state == "missing_path":
+            tooltip = resolved or source
+            return "パスなし", f"{label}が見つかりません: {tooltip}", state
+        return Path(resolved).name, resolved, state
 
     def _table_display_value(self, value: str, is_path: bool) -> str:
         if not value:
@@ -631,13 +681,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_output_preview()
         self._update_action_buttons()
 
-    def _selected_reel_has_required_paths(self) -> bool:
+    def _selected_reel_path_issue(self) -> str:
         reel_data = self._selected_reel()
         if not isinstance(reel_data, dict):
-            return False
-        plate = self._reel_path_value(reel_data, "_resolved_plate_path", self._plate_path_field)
-        stmap = self._reel_path_value(reel_data, "_resolved_stmap_path", self._stmap_field)
-        return bool(plate and stmap)
+            return "リールを選択してください。"
+        for kind, label in (("plate", "プレート"), ("stmap", "STMap")):
+            _source, _resolved, state = self._reel_path_state(reel_data, kind)
+            if state == "missing_shotgrid":
+                return f"{label}のShotGrid値が未設定です。"
+            if state == "missing_path":
+                return f"{label}のパスが存在しません。"
+        return ""
+
+    def _selected_reel_has_required_paths(self) -> bool:
+        return self._selected_reel_path_issue() == ""
 
     def _selected_outputs(self) -> list[str]:
         return [
@@ -666,8 +723,9 @@ class MainWindow(QtWidgets.QMainWindow):
         plate_path = self._reel_path_value(reel_data, "_resolved_plate_path", self._plate_path_field)
         stmap_path = self._reel_path_value(reel_data, "_resolved_stmap_path", self._stmap_field)
         reel = str(reel_data.get("code") or "")
-        if not plate_path:
-            self._set_output_preview_message("プレートパスが未設定のため、出力先を表示できません。")
+        issue = self._selected_reel_path_issue()
+        if issue:
+            self._set_output_preview_message(f"{issue} 出力先を表示できません。")
             return
 
         try:
@@ -709,8 +767,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if not shot or not reel:
             self.status_label.setText("キューに入れる前にショットとリールを選択してください。")
             return
-        if not self._selected_reel_has_required_paths():
-            self.status_label.setText("キューに追加できません: プレートまたはSTMapが未設定です。")
+        issue = self._selected_reel_path_issue()
+        if issue:
+            self.status_label.setText(f"キューに追加できません: {issue}")
             return
         key = self._queue_key(shot, reel)
         if any(self._queue_key(item["shot"], item["reel"]) == key for item in self._deadline_queue):
@@ -757,6 +816,14 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         item.setForeground(QtGui.QBrush(QtGui.QColor("#ffb86c")))
         item.setBackground(QtGui.QBrush(QtGui.QColor("#3a2420")))
+
+    def _style_path_state_item(self, item: QtWidgets.QTableWidgetItem, state: str) -> None:
+        if state == "missing_shotgrid":
+            item.setForeground(QtGui.QBrush(QtGui.QColor("#ffb86c")))
+            item.setBackground(QtGui.QBrush(QtGui.QColor("#3a2420")))
+        elif state == "missing_path":
+            item.setForeground(QtGui.QBrush(QtGui.QColor("#ff6b6b")))
+            item.setBackground(QtGui.QBrush(QtGui.QColor("#3a1d24")))
 
     def _update_action_buttons(self) -> None:
         if hasattr(self, "add_queue_button"):

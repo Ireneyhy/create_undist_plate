@@ -14,11 +14,18 @@ class Validator:
     def validate(self, plate: PlateData, outputs: list[str] | None = None) -> ValidationResult:
         outputs = outputs or []
         result = ValidationResult()
+        raw_plate = str(plate.metadata.get("raw_plate_path", plate.plate_path) or "")
+        raw_stmap = str(plate.metadata.get("raw_stmap_path", plate.stmap_path) or "")
+
+        self._validate_shotgrid_value(result, "plate", raw_plate)
+        self._validate_shotgrid_value(result, "stmap", raw_stmap)
         self._validate_path_text(result, "plate", plate.plate_path)
         self._validate_path_text(result, "stmap", plate.stmap_path)
-        stmap_error = validate_stmap_name(plate.stmap_path)
-        if stmap_error:
-            result.add("ERROR", stmap_error)
+
+        if raw_stmap:
+            stmap_error = validate_stmap_name(plate.stmap_path)
+            if stmap_error:
+                result.add("ERROR", stmap_error)
 
         self._validate_plate_files(result, plate.plate_path)
         self._validate_input_path(result, "stmap", plate.stmap_path)
@@ -27,12 +34,16 @@ class Validator:
         self._validate_template_node_names(result, outputs)
         return result
 
+    def _validate_shotgrid_value(self, result: ValidationResult, label: str, value: str) -> None:
+        if not value.strip():
+            result.add("ERROR", f"{label} ShotGrid field is empty.")
+
     def _validate_path_text(self, result: ValidationResult, label: str, value: str) -> None:
         if not value:
-            result.add("ERROR", f"{label} path is empty.")
+            result.add("ERROR", f"{label} resolved path is empty.")
             return
         if value != value.strip():
-            result.add("WARNING", f"{label} path has leading or trailing whitespace.")
+            result.add("WARNING", f"{label} resolved path has leading or trailing whitespace.")
 
     def _validate_plate_files(self, result: ValidationResult, value: str) -> None:
         if not value:
@@ -42,6 +53,8 @@ class Validator:
         result.add("ERROR", f"plate has no EXR files: {value}")
 
     def _validate_input_path(self, result: ValidationResult, label: str, value: str) -> None:
+        if not value:
+            return
         exists = Path(value).exists()
         if exists:
             return
