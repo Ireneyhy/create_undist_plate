@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from undist_tool.config import default_config_path, load_config
-from undist_tool.flowpt_client import ShotgunFunctionFlowPTClient
+from undist_tool.flowpt_client import ShotgunFunctionFlowPTClient, preload_shotgun_function
 from undist_tool.job_builder import JobBuilder
 from undist_tool.nuke_runner import NukeRunner
 from undist_tool.validator import Validator
@@ -52,6 +52,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if not raw_argv:
+            config = load_config(Path(args.config))
+            preload_shotgun_function(config)
             from undist_tool.ui import run_ui
 
             return run_ui(default_config=args.config)

@@ -5,6 +5,7 @@ import importlib
 import importlib.util
 import os
 import re
+import ssl
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,13 @@ from .path_utils import (
     resolve_plate_path,
     resolve_stmap_value,
 )
+
+
+def preload_shotgun_function(config: dict) -> None:
+    modules_path = ensure_pipeline_api_modules_path(config)
+    _drop_mismatched_shotgun_function_module(modules_path)
+    with _without_shotgun_function_auto_init():
+        importlib.import_module("shotgun_function")
 
 
 class ShotgunFunctionFlowPTClient:
@@ -43,11 +51,13 @@ class ShotgunFunctionFlowPTClient:
 
     def _connect(self):
         modules_path = ensure_pipeline_api_modules_path(self.config)
+        self._drop_mismatched_shotgun_function(modules_path)
         try:
             shotgun_function = self._import_shotgun_function()
         except ImportError as exc:
             shotgun_function = self._import_shotgun_function_from_path(modules_path, exc)
 
+        self._normalize_shotgrid_url(shotgun_function)
         project = self._resolve_project(shotgun_function)
         self.project = project
         return shotgun_function
@@ -62,9 +72,60 @@ class ShotgunFunctionFlowPTClient:
             sg, project, _project_id = shotgun_function.get_project(PRJ_CODE=sg_project_name)
         except TypeError as exc:
             raise ValueError(f"Invalid project name: {sg_project_name}") from exc
+        except Exception as exc:
+            self._raise_shotgrid_connection_error(exc, shotgun_function)
         if sg is not None and project is not None:
             return project
 
+    def _normalize_shotgrid_url(self, shotgun_function) -> None:
+        url = str(
+            os.getenv("K_SHOTGUN_URL")
+            or os.getenv("SHOTGUN_URL")
+            or getattr(shotgun_function, "SHOTGUN_URL", "")
+        ).strip()
+        if not url:
+            return
+        normalized = url
+        if normalized.startswith("http://") and "shotgrid.autodesk.com" in normalized:
+            normalized = "https://" + normalized[len("http://"):]
+        if normalized == url:
+            return
+        os.environ["SHOTGUN_URL"] = normalized
+        if os.getenv("K_SHOTGUN_URL"):
+            os.environ["K_SHOTGUN_URL"] = normalized
+        try:
+            shotgun_function.SHOTGUN_URL = normalized
+        except Exception:
+            pass
+
+    def _raise_shotgrid_connection_error(self, exc: Exception, shotgun_function) -> None:
+        if not self._is_ssl_wrong_version_error(exc):
+            raise exc
+        url = str(os.getenv("SHOTGUN_URL") or getattr(shotgun_function, "SHOTGUN_URL", "") or "").strip()
+        proxy_names = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+        proxies = [name for name in proxy_names if os.getenv(name)]
+        proxy_hint = ", ".join(proxies) if proxies else "none detected"
+        raise ConnectionError(
+            "ShotGrid SSL接続に失敗しました: wrong SSL version number. "
+            "SHOTGUN_URL/K_SHOTGUN_URL が https:// のShotGrid URLか確認してください。"
+            "また HTTPS_PROXY/HTTP_PROXY が不正なURLを指していないか確認してください。 "
+            f"URL: {url or 'unknown'}. Proxy env: {proxy_hint}."
+        ) from exc
+
+    def _is_ssl_wrong_version_error(self, exc: Exception) -> bool:
+        if "WRONG_VERSION_NUMBER" in str(exc).upper() or "WRONG VERSION NUMBER" in str(exc).upper():
+            return True
+        current: BaseException | None = exc
+        while current is not None:
+            if isinstance(current, ssl.SSLError):
+                ssl_text = str(current).upper()
+                if "WRONG_VERSION_NUMBER" in ssl_text or "WRONG VERSION NUMBER" in ssl_text:
+                    return True
+            current = current.__cause__ or current.__context__
+        return False
+
+    def _drop_mismatched_shotgun_function(self, modules_path: str) -> None:
+        _drop_mismatched_shotgun_function_module(modules_path)
 
     def _import_shotgun_function(self):
         with _without_shotgun_function_auto_init():
@@ -136,17 +197,30 @@ class ShotgunFunctionFlowPTClient:
             return str(value.get("code") or value.get("name") or "")
         return str(value or "")
 
-    def get_reels_for_shot(self, shot: str) -> list[dict[str, Any]]:
-        shot_data = self.sgf.get_shot_data_by_name(shot)
-        if shot_data is None:
-            raise ValueError(f"FlowPT shot not found: {shot}")
-
+    def get_reels_for_shot(self, shot: str | dict[str, Any]) -> list[dict[str, Any]]:
+        shot_data = self._resolve_shot_data(shot)
         reels = self._find_reels(shot_data)
         for reel in reels:
             reel["_resolved_plate_path"] = self._resolve_plate_field(reel)
             reel[self.stmap_field] = self._derive_stmap_filename(reel)
             reel["_resolved_stmap_path"] = self._resolve_stmap_field(reel)
         return reels
+
+    def _resolve_shot_data(self, shot: str | dict[str, Any]) -> dict[str, Any]:
+        if isinstance(shot, dict):
+            shot_id = shot.get("id")
+            if shot_id and hasattr(self.sgf, "get_shot_data_by_id"):
+                shot_data = self.sgf.get_shot_data_by_id(shot_id)
+                if shot_data is not None:
+                    return shot_data
+            if shot.get("code"):
+                return shot
+            raise ValueError("FlowPT shot data is missing code/id.")
+
+        shot_data = self.sgf.get_shot_data_by_name(shot)
+        if shot_data is None:
+            raise ValueError(f"FlowPT shot not found: {shot}")
+        return shot_data
 
     def _find_reels(self, shot_data: dict[str, Any]) -> list[dict[str, Any]]:
         fields = [
@@ -294,6 +368,14 @@ class ShotgunFunctionFlowPTClient:
                 "raw_stmap_path": raw_stmap_path,
             },
         )
+
+
+def _drop_mismatched_shotgun_function_module(modules_path: str) -> None:
+    loaded = sys.modules.get("shotgun_function")
+    loaded_file = Path(str(getattr(loaded, "__file__", ""))).resolve() if loaded else None
+    expected_root = Path(modules_path).resolve()
+    if loaded_file and expected_root not in loaded_file.parents:
+        sys.modules.pop("shotgun_function", None)
 
 
 @contextmanager

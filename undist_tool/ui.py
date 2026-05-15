@@ -25,6 +25,17 @@ OUTPUTS = ("exr", "jpg", "thumbnail", "txt")
 PLATE_COLORSPACES = ("ACES2065-1", "ACEScg")
 
 
+def _format_exception(exc: BaseException) -> str:
+    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+
+def _friendly_exception_message(exc: BaseException) -> str:
+    message = str(exc).strip()
+    if message:
+        return message
+    return exc.__class__.__name__
+
+
 class ShotLoadWorker(QtCore.QObject):
     log = QtCore.Signal(str)
     loaded = QtCore.Signal(object)
@@ -42,9 +53,9 @@ class ShotLoadWorker(QtCore.QObject):
             sequences = client.list_sequences()
             shots = client.list_shots()
             self.loaded.emit({"sequences": sequences, "shots": shots})
-        except Exception as exc:
-            self.log.emit(traceback.format_exc())
-            self.failed.emit(str(exc))
+        except BaseException as exc:
+            self.log.emit(_format_exception(exc))
+            self.failed.emit(_friendly_exception_message(exc))
 
 
 class ReelLoadWorker(QtCore.QObject):
@@ -52,7 +63,7 @@ class ReelLoadWorker(QtCore.QObject):
     loaded = QtCore.Signal(object)
     failed = QtCore.Signal(str)
 
-    def __init__(self, config_path: str, shot: str):
+    def __init__(self, config_path: str, shot: object):
         super().__init__()
         self.config_path = config_path
         self.shot = shot
@@ -70,9 +81,9 @@ class ReelLoadWorker(QtCore.QObject):
                     "stmap_field": client.stmap_field,
                 }
             )
-        except Exception as exc:
-            self.log.emit(traceback.format_exc())
-            self.failed.emit(str(exc))
+        except BaseException as exc:
+            self.log.emit(_format_exception(exc))
+            self.failed.emit(_friendly_exception_message(exc))
 
 
 class SingleJobWorker(QtCore.QObject):
@@ -244,13 +255,16 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__()
         self._thread: QtCore.QThread | None = None
         self._worker: QtCore.QObject | None = None
-        self._shot_thread: QtCore.QThread | None = None
-        self._shot_worker: ShotLoadWorker | None = None
-        self._reel_thread: QtCore.QThread | None = None
-        self._reel_worker: ReelLoadWorker | None = None
+        self._startup_shot_thread: QtCore.QThread | None = None
+        self._startup_shot_worker: ShotLoadWorker | None = None
+        self._loading_shots = False
+        self._loading_reels = False
         self._shots: list[dict] = []
         self._sequences: list[dict] = []
         self._reels: list[dict] = []
+        self._main_client: ShotgunFunctionFlowPTClient | None = None
+        self._main_client_config_path: str = ""
+        self._reels_cache: dict[str, dict] = {}
         self._deadline_queue: list[dict] = []
         self._active_render_target = ""
         self._plate_path_field = "sg_platefilepath"
@@ -279,12 +293,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.config_edit.setPlaceholderText(str(default_config_path()))
         browse_button = QtWidgets.QPushButton("参照")
         browse_button.clicked.connect(self._browse_config)
-        reload_button = QtWidgets.QPushButton("ShotGrid再読み込み")
-        reload_button.clicked.connect(self._load_shots)
+        self.reload_button = QtWidgets.QPushButton("ShotGrid再読み込み")
+        self.reload_button.clicked.connect(self._load_shots)
         config_row.addWidget(self._label("設定"), 0)
         config_row.addWidget(self.config_edit, 1)
         config_row.addWidget(browse_button, 0)
-        config_row.addWidget(reload_button, 0)
+        config_row.addWidget(self.reload_button, 0)
         form_layout.addLayout(config_row)
 
         input_grid = QtWidgets.QGridLayout()
@@ -319,11 +333,11 @@ class MainWindow(QtWidgets.QMainWindow):
         input_grid.setColumnStretch(1, 1)
         input_grid.addWidget(self._label("検索"), 0, 0)
         input_grid.addWidget(self.shot_search_edit, 0, 1)
-        input_grid.addWidget(self._label("シーケンス"), 1, 0)
+        input_grid.addWidget(self._label("Sequence"), 1, 0)
         input_grid.addWidget(self.sequence_combo, 1, 1)
-        input_grid.addWidget(self._label("ショット"), 2, 0)
+        input_grid.addWidget(self._label("Shot"), 2, 0)
         input_grid.addWidget(self.shot_combo, 2, 1)
-        input_grid.addWidget(self._label("プレート色空間"), 3, 0)
+        input_grid.addWidget(self._label("Plate colorspace"), 3, 0)
         input_grid.addWidget(self.colorspace_combo, 3, 1)
         form_layout.addLayout(input_grid)
 
@@ -409,7 +423,7 @@ class MainWindow(QtWidgets.QMainWindow):
         layout.addWidget(self.log_edit, 1)
 
         self._apply_dark_theme()
-        QtCore.QTimer.singleShot(0, self._load_shots)
+        QtCore.QTimer.singleShot(0, self._load_shots_on_startup)
 
     def _label(self, text: str) -> QtWidgets.QLabel:
         label = QtWidgets.QLabel(text)
@@ -442,9 +456,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.config_edit.setText(path)
             self._load_shots()
 
-    def _load_shots(self) -> None:
-        if self._shot_thread is not None:
+    def _load_shots_on_startup(self) -> None:
+        if self._startup_shot_thread is not None or self._loading_shots:
             return
+        self._loading_shots = True
+        if hasattr(self, "reload_button"):
+            self.reload_button.setEnabled(False)
         self.status_label.setText("ShotGridのショットを読み込み中...")
         self.sequence_combo.clear()
         self.shot_combo.clear()
@@ -452,20 +469,33 @@ class MainWindow(QtWidgets.QMainWindow):
         self._shots = []
         self._sequences = []
         self._reels = []
-        self._shot_thread = QtCore.QThread(self)
-        self._shot_worker = ShotLoadWorker(self.config_edit.text().strip() or str(default_config_path()))
-        self._shot_worker.moveToThread(self._shot_thread)
-        self._shot_thread.started.connect(self._shot_worker.run)
-        self._shot_worker.log.connect(self._append_log)
-        self._shot_worker.loaded.connect(self._shots_loaded)
-        self._shot_worker.failed.connect(self._shot_load_failed)
-        self._shot_worker.loaded.connect(self._shot_thread.quit)
-        self._shot_worker.failed.connect(self._shot_thread.quit)
-        self._shot_worker.loaded.connect(self._shot_worker.deleteLater)
-        self._shot_worker.failed.connect(self._shot_worker.deleteLater)
-        self._shot_thread.finished.connect(self._shot_thread.deleteLater)
-        self._shot_thread.finished.connect(self._clear_shot_thread)
-        self._shot_thread.start()
+        self._reels_cache.clear()
+        self._main_client = None
+        self._main_client_config_path = ""
+        self._startup_shot_thread = QtCore.QThread(self)
+        self._startup_shot_worker = ShotLoadWorker(self.config_edit.text().strip() or str(default_config_path()))
+        self._startup_shot_worker.moveToThread(self._startup_shot_thread)
+        self._startup_shot_thread.started.connect(self._startup_shot_worker.run)
+        self._startup_shot_worker.log.connect(self._append_log)
+        self._startup_shot_worker.loaded.connect(self._shots_loaded)
+        self._startup_shot_worker.failed.connect(self._shot_load_failed)
+        self._startup_shot_worker.loaded.connect(self._startup_shot_thread.quit)
+        self._startup_shot_worker.failed.connect(self._startup_shot_thread.quit)
+        self._startup_shot_worker.loaded.connect(self._startup_shot_worker.deleteLater)
+        self._startup_shot_worker.failed.connect(self._startup_shot_worker.deleteLater)
+        self._startup_shot_thread.finished.connect(self._startup_shot_thread.deleteLater)
+        self._startup_shot_thread.finished.connect(self._clear_startup_shot_thread)
+        self._startup_shot_thread.start()
+
+    def _load_shots(self) -> None:
+        self._load_shots_on_startup()
+
+    def _clear_startup_shot_thread(self) -> None:
+        self._startup_shot_thread = None
+        self._startup_shot_worker = None
+        self._loading_shots = False
+        if hasattr(self, "reload_button"):
+            self.reload_button.setEnabled(True)
 
     @QtCore.Slot(object)
     def _shots_loaded(self, payload: object) -> None:
@@ -483,10 +513,6 @@ class MainWindow(QtWidgets.QMainWindow):
     def _shot_load_failed(self, message: str) -> None:
         self.status_label.setText("ShotGridのショット読み込みに失敗しました。")
         QtWidgets.QMessageBox.warning(self, "Create Undist Plate", message)
-
-    def _clear_shot_thread(self) -> None:
-        self._shot_thread = None
-        self._shot_worker = None
 
     def _populate_sequences(self) -> None:
         selected = self.sequence_combo.currentText()
@@ -539,32 +565,63 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _shot_selection_changed(self, index: int) -> None:
         shot = self.shot_combo.currentText().strip()
+        shot_data = self.shot_combo.currentData()
         if index < 0 or not shot:
             self._clear_reel_table()
             self._refresh_output_preview()
             return
-        self._load_reels(shot)
+        self._load_reels(shot_data if isinstance(shot_data, dict) else shot, shot)
 
-    def _load_reels(self, shot: str) -> None:
-        if self._reel_thread is not None:
+    def _load_reels(self, shot: object, shot_label: str) -> None:
+        if self._loading_reels:
             return
-        self.status_label.setText(f"{shot} のリールを読み込み中...")
+
+        cache_key = self._reel_cache_key(shot, shot_label)
+        cached = self._reels_cache.get(cache_key) if cache_key else None
+        if cached is not None:
+            self._reels_loaded(cached)
+            return
+
+        self._loading_reels = True
+        self.status_label.setText(f"{shot_label} のリールを読み込み中...")
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         self._clear_reel_table()
         self._reels = []
-        self._reel_thread = QtCore.QThread(self)
-        self._reel_worker = ReelLoadWorker(self.config_edit.text().strip() or str(default_config_path()), shot)
-        self._reel_worker.moveToThread(self._reel_thread)
-        self._reel_thread.started.connect(self._reel_worker.run)
-        self._reel_worker.log.connect(self._append_log)
-        self._reel_worker.loaded.connect(self._reels_loaded)
-        self._reel_worker.failed.connect(self._reel_load_failed)
-        self._reel_worker.loaded.connect(self._reel_thread.quit)
-        self._reel_worker.failed.connect(self._reel_thread.quit)
-        self._reel_worker.loaded.connect(self._reel_worker.deleteLater)
-        self._reel_worker.failed.connect(self._reel_worker.deleteLater)
-        self._reel_thread.finished.connect(self._reel_thread.deleteLater)
-        self._reel_thread.finished.connect(self._clear_reel_thread)
-        self._reel_thread.start()
+        try:
+            client = self._get_main_client()
+            payload = {
+                "reels": client.get_reels_for_shot(shot),
+                "plate_field": client.plate_path_field,
+                "stmap_field": client.stmap_field,
+            }
+            if cache_key:
+                self._reels_cache[cache_key] = payload
+            self._reels_loaded(payload)
+        except BaseException as exc:
+            self._append_log(_format_exception(exc))
+            self._reel_load_failed(_friendly_exception_message(exc))
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            self._loading_reels = False
+
+    def _reel_cache_key(self, shot: object, shot_label: str) -> str:
+        if isinstance(shot, dict):
+            shot_id = shot.get("id")
+            if shot_id:
+                return f"id:{shot_id}"
+            code = shot.get("code")
+            if code:
+                return f"code:{code}"
+        return f"code:{shot_label}" if shot_label else ""
+
+    def _get_main_client(self) -> ShotgunFunctionFlowPTClient:
+        config_path = self.config_edit.text().strip() or str(default_config_path())
+        if self._main_client is None or self._main_client_config_path != config_path:
+            config = load_config(Path(config_path))
+            self._main_client = ShotgunFunctionFlowPTClient(config=config)
+            self._main_client_config_path = config_path
+            self._reels_cache.clear()
+        return self._main_client
 
     @QtCore.Slot(object)
     def _reels_loaded(self, payload: object) -> None:
@@ -605,10 +662,6 @@ class MainWindow(QtWidgets.QMainWindow):
     def _reel_load_failed(self, message: str) -> None:
         self.status_label.setText("ShotGridのリール読み込みに失敗しました。")
         QtWidgets.QMessageBox.warning(self, "Create Undist Plate", message)
-
-    def _clear_reel_thread(self) -> None:
-        self._reel_thread = None
-        self._reel_worker = None
 
     def _clear_reel_table(self) -> None:
         self.reel_table.clearContents()
