@@ -134,7 +134,7 @@ class SingleJobWorker(QtCore.QObject):
 
             runner = NukeRunner(config)
             if self.render_target == "deadline":
-                self.log.emit("Deadlineへ送信中")
+                self.log.emit("Submitting to Deadline...")
                 result = runner.submit_to_deadline(job_json)
                 self.log.emit("DEADLINE: " + " ".join(result.command))
                 if result.output:
@@ -143,7 +143,7 @@ class SingleJobWorker(QtCore.QObject):
                     self.finished.emit(False, f"Deadline送信に失敗しました。終了コード: {result.returncode}")
                     return
                 suffix = f" Job ID: {result.job_id}" if result.job_id else ""
-                self.finished.emit(True, "Deadlineへ送信しました。" + suffix)
+                self.finished.emit(True, "Submitted to Deadline." + suffix)
             else:
                 self.log.emit("ローカルNukeレンダーを開始")
                 result = runner.run(job_json)
@@ -254,7 +254,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._deadline_queue: list[dict] = []
         self._active_render_target = ""
         self._plate_path_field = "sg_platefilepath"
-        self._stmap_field = "sg_stmap"
+        self._stmap_field = "_derived_stmap_source"
 
         self.setWindowTitle("Create Undist Plate")
         self.resize(980, 720)
@@ -302,7 +302,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._configure_combo_scroll(self.sequence_combo)
         self._configure_combo_scroll(self.shot_combo)
         self.reel_table = QtWidgets.QTableWidget(0, 3)
-        self.reel_table.setHorizontalHeaderLabels(["Reel", "Plate", "STMap"])
+        self.reel_table.setHorizontalHeaderLabels(["リール", "プレート", "STMap"])
         self.reel_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.reel_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.reel_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
@@ -319,11 +319,11 @@ class MainWindow(QtWidgets.QMainWindow):
         input_grid.setColumnStretch(1, 1)
         input_grid.addWidget(self._label("検索"), 0, 0)
         input_grid.addWidget(self.shot_search_edit, 0, 1)
-        input_grid.addWidget(self._label("Sequence"), 1, 0)
+        input_grid.addWidget(self._label("シーケンス"), 1, 0)
         input_grid.addWidget(self.sequence_combo, 1, 1)
-        input_grid.addWidget(self._label("Shot"), 2, 0)
+        input_grid.addWidget(self._label("ショット"), 2, 0)
         input_grid.addWidget(self.shot_combo, 2, 1)
-        input_grid.addWidget(self._label("Plate colorspace"), 3, 0)
+        input_grid.addWidget(self._label("プレート色空間"), 3, 0)
         input_grid.addWidget(self.colorspace_combo, 3, 1)
         form_layout.addLayout(input_grid)
 
@@ -342,11 +342,12 @@ class MainWindow(QtWidgets.QMainWindow):
         form_layout.addLayout(queue_add_row)
 
         self.queue_table = QtWidgets.QTableWidget(0, 3)
-        self.queue_table.setHorizontalHeaderLabels(["Shot", "Reel", "Plate"])
+        self.queue_table.setHorizontalHeaderLabels(["ショット", "リール", "プレート"])
         self.queue_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.queue_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.queue_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.queue_table.verticalHeader().setVisible(False)
+        self.queue_table.itemSelectionChanged.connect(self._queue_selection_changed)
         self.queue_table.setMinimumHeight(190)
         self.queue_table.setMaximumHeight(260)
         self.queue_table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
@@ -392,7 +393,7 @@ class MainWindow(QtWidgets.QMainWindow):
         action_row.addStretch(1)
         self.deadline_button = QtWidgets.QPushButton("Submit to Deadline")
         self.deadline_button.clicked.connect(self._submit_to_deadline)
-        self.local_render_button = QtWidgets.QPushButton("Local Render (1 item)")
+        self.local_render_button = QtWidgets.QPushButton("Render Locally (1 item)")
         self.local_render_button.clicked.connect(self._render_locally)
         action_row.addWidget(self.deadline_button)
         action_row.addWidget(self.local_render_button)
@@ -661,7 +662,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return "SG未設定", f"{label}のShotGrid値が未設定です。", state
         if state == "missing_path":
             tooltip = resolved or source
-            return "パスなし", f"{label}が見つかりません: {tooltip}", state
+            return "ファイル未検出", f"{label}ファイルが見つかりません: {tooltip}", state
         return Path(resolved).name, resolved, state
 
     def _table_display_value(self, value: str, is_path: bool) -> str:
@@ -678,6 +679,8 @@ class MainWindow(QtWidgets.QMainWindow):
         return reel if isinstance(reel, dict) else None
 
     def _reel_selection_changed(self) -> None:
+        if hasattr(self, "queue_table") and self.reel_table.hasFocus():
+            self.queue_table.clearSelection()
         self._refresh_output_preview()
         self._update_action_buttons()
 
@@ -690,7 +693,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if state == "missing_shotgrid":
                 return f"{label}のShotGrid値が未設定です。"
             if state == "missing_path":
-                return f"{label}のパスが存在しません。"
+                return f"{label}ファイルが見つかりません。"
         return ""
 
     def _selected_reel_has_required_paths(self) -> bool:
@@ -714,29 +717,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._set_output_preview_message("出力が選択されていません。")
             return
 
-        shot = self.shot_combo.currentText().strip() if hasattr(self, "shot_combo") else ""
-        reel_data = self._selected_reel() if hasattr(self, "reel_table") else None
-        if not shot or not isinstance(reel_data, dict):
-            self._set_output_preview_message("出力先を表示するにはショットとリールを選択してください。")
-            return
-
-        plate_path = self._reel_path_value(reel_data, "_resolved_plate_path", self._plate_path_field)
-        stmap_path = self._reel_path_value(reel_data, "_resolved_stmap_path", self._stmap_field)
-        reel = str(reel_data.get("code") or "")
-        issue = self._selected_reel_path_issue()
-        if issue:
-            self._set_output_preview_message(f"{issue} 出力先を表示できません。")
+        plate_data = self._selected_output_preview_plate_data()
+        if plate_data is None:
+            if self.output_table.rowCount() == 0:
+                self._set_output_preview_message("出力先を表示するにはキュー行、またはショットとリールを選択してください。")
             return
 
         try:
             config = load_config(Path(self.config_edit.text().strip() or str(default_config_path())))
-            plate_data = PlateData(
-                shot=shot,
-                reel=reel,
-                plate_path=plate_path,
-                stmap_path=stmap_path,
-                colorspace=self.colorspace_combo.currentText(),
-            )
             job = JobBuilder(config).build(plate_data, version=None, outputs=outputs)
         except Exception as exc:
             self._set_output_preview_message(f"出力先プレビューを表示できません: {exc}")
@@ -749,6 +737,41 @@ class MainWindow(QtWidgets.QMainWindow):
             path_item.setToolTip(path)
             self.output_table.setItem(row, 0, label_item)
             self.output_table.setItem(row, 1, path_item)
+
+    def _selected_output_preview_plate_data(self) -> PlateData | None:
+        queue_item = self._selected_queue_item() if hasattr(self, "queue_table") else None
+        if queue_item is not None:
+            shot = str(queue_item.get("shot") or "")
+            reel = str(queue_item.get("reel") or "")
+            plate_path = str(queue_item.get("plate") or "")
+            stmap_path = str(queue_item.get("stmap") or "")
+            if shot and reel and plate_path and stmap_path:
+                return PlateData(
+                    shot=shot,
+                    reel=reel,
+                    plate_path=plate_path,
+                    stmap_path=stmap_path,
+                    colorspace=self.colorspace_combo.currentText(),
+                )
+            return None
+
+        shot = self.shot_combo.currentText().strip() if hasattr(self, "shot_combo") else ""
+        reel_data = self._selected_reel() if hasattr(self, "reel_table") else None
+        if not shot or not isinstance(reel_data, dict):
+            return None
+
+        issue = self._selected_reel_path_issue()
+        if issue:
+            self._set_output_preview_message(f"{issue} 出力先を表示できません。")
+            return None
+
+        return PlateData(
+            shot=shot,
+            reel=str(reel_data.get("code") or ""),
+            plate_path=self._reel_path_value(reel_data, "_resolved_plate_path", self._plate_path_field),
+            stmap_path=self._reel_path_value(reel_data, "_resolved_stmap_path", self._stmap_field),
+            colorspace=self.colorspace_combo.currentText(),
+        )
 
     def _set_output_preview_message(self, message: str) -> None:
         self.output_table.setRowCount(1)
@@ -776,8 +799,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.status_label.setText("選択したリールはすでにキューに入っています。")
             return
         plate = self._reel_path_value(reel_data, "_resolved_plate_path", self._plate_path_field) if isinstance(reel_data, dict) else ""
-        self._deadline_queue.append({"shot": shot, "reel": reel, "plate": plate})
+        stmap = self._reel_path_value(reel_data, "_resolved_stmap_path", self._stmap_field) if isinstance(reel_data, dict) else ""
+        self._deadline_queue.append({"shot": shot, "reel": reel, "plate": plate, "stmap": stmap})
         self._refresh_queue_table()
+        self.queue_table.selectRow(len(self._deadline_queue) - 1)
         self.status_label.setText(f"{shot} / {reel} をキューに追加しました。")
         self._update_action_buttons()
 
@@ -787,14 +812,30 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         removed = self._deadline_queue.pop(row)
         self._refresh_queue_table()
+        if self._deadline_queue:
+            self.queue_table.selectRow(min(row, len(self._deadline_queue) - 1))
+        self._refresh_output_preview()
         self.status_label.setText(f"{removed['shot']} / {removed['reel']} を削除しました。")
         self._update_action_buttons()
 
     def _clear_deadline_queue(self) -> None:
         self._deadline_queue = []
         self._refresh_queue_table()
+        self._refresh_output_preview()
         self.status_label.setText("Deadlineキューをクリアしました。")
         self._update_action_buttons()
+
+    def _queue_selection_changed(self) -> None:
+        self._refresh_output_preview()
+
+    def _selected_queue_item(self) -> dict | None:
+        selection_model = self.queue_table.selectionModel()
+        if selection_model is None or not selection_model.hasSelection():
+            return None
+        row = self.queue_table.currentRow()
+        if row < 0 or row >= len(self._deadline_queue):
+            return None
+        return self._deadline_queue[row]
 
     def _refresh_queue_table(self) -> None:
         self.queue_table.clearContents()

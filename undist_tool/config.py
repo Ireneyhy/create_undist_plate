@@ -19,7 +19,9 @@ REQUIRED_TOP_LEVEL_KEYS = (
 REQUIRED_FLOWPT_KEYS = (
     "reel_shot_link_field",
     "reel_plate_path_field",
-    "reel_stmap_field",
+    "reel_camera_field",
+    "reel_lens_field",
+    "reel_focal_length_field",
 )
 REQUIRED_NODE_NAME_KEYS = (
     "plate_read",
@@ -59,7 +61,7 @@ def load_config(path: Path) -> dict[str, Any]:
     _resolve_config_paths(config)
     _validate_resolved_config(config)
     config["_config_path"] = str(path)
-    config["_tool_root"] = str(path.resolve().parent)
+    config["_tool_root"] = str(tool_root())
     return config
 
 
@@ -133,6 +135,13 @@ def _validate_required_config(config: dict[str, Any]) -> None:
     flowpt = config["flowpt"]
     if not isinstance(flowpt, dict):
         raise ValueError("Config key flowpt must be a mapping.")
+    flowpt.setdefault("reel_camera_field", "sg_camera")
+    if not flowpt.get("reel_lens_field") and flowpt.get("reel_lens_serial_field"):
+        flowpt["reel_lens_field"] = flowpt["reel_lens_serial_field"]
+    flowpt.setdefault("reel_lens_field", "sg_lens_serial_link")
+    flowpt.setdefault("reel_focal_length_field", "sg_focal_length")
+    flowpt.setdefault("lens_lens_name_field", "sg_lens_name")
+    flowpt.setdefault("lens_serial_field", "sg_lens_serial")
     missing_flowpt = [key for key in REQUIRED_FLOWPT_KEYS if not flowpt.get(key)]
     if missing_flowpt:
         raise ValueError(f"Missing required flowpt key(s): {', '.join(missing_flowpt)}")
@@ -167,7 +176,7 @@ def _set_derived_config_values(config: dict[str, Any], path: Path) -> None:
         if k_tools_root
         else ""
     )
-    config["_tool_root"] = str(path.resolve().parent)
+    config["_tool_root"] = str(tool_root())
 
 
 def _resolve_config_paths(config: dict[str, Any]) -> None:

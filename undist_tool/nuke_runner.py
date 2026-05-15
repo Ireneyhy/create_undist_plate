@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -85,17 +86,17 @@ class NukeRunner:
                 "Prepared scene and sidecar outputs locally; no EXR/JPG sequence render was requested.",
             )
 
-        submit_dir = Path(job_json).parent / "_deadline"
-        submit_dir.mkdir(parents=True, exist_ok=True)
-        job_info = submit_dir / f"{Path(job_json).stem}.deadline.job"
-        plugin_info = submit_dir / f"{Path(job_json).stem}.deadline.plugin"
+        with tempfile.TemporaryDirectory(prefix="undist_deadline_") as submit_dir_name:
+            submit_dir = Path(submit_dir_name)
+            job_info = submit_dir / f"{Path(job_json).stem}.deadline.job"
+            plugin_info = submit_dir / f"{Path(job_json).stem}.deadline.plugin"
 
-        self._write_deadline_info_files(job, job_info, plugin_info, write_nodes)
+            self._write_deadline_info_files(job, job_info, plugin_info, write_nodes)
 
-        command = [command_path, str(job_info), str(plugin_info)]
-        print("DEADLINE:", " ".join(command))
-        completed = subprocess.run(command, capture_output=True, text=True, check=False)
-        output = (completed.stdout or "") + (completed.stderr or "")
+            command = [command_path, str(job_info), str(plugin_info)]
+            print("DEADLINE:", " ".join(command))
+            completed = subprocess.run(command, capture_output=True, text=True, check=False)
+            output = (completed.stdout or "") + (completed.stderr or "")
         if output:
             print(output.rstrip())
         return DeadlineSubmitResult(

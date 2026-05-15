@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import importlib
 import importlib.util
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,16 @@ class ShotgunFunctionFlowPTClient:
         self.config = config
         self.flowpt_config = dict(config["flowpt"])
         self.plate_path_field = self.flowpt_config["reel_plate_path_field"]
-        self.stmap_field = self.flowpt_config["reel_stmap_field"]
+        self.camera_field = self.flowpt_config.get("reel_camera_field", "sg_camera")
+        self.lens_field = (
+            self.flowpt_config.get("reel_lens_field")
+            or self.flowpt_config.get("reel_lens_serial_field")
+            or "sg_lens_serial_link"
+        )
+        self.focal_length_field = self.flowpt_config.get("reel_focal_length_field", "sg_focal_length")
+        self.lens_name_field = self.flowpt_config.get("lens_lens_name_field", "sg_lens_name")
+        self.lens_serial_field = self.flowpt_config.get("lens_serial_field", "sg_lens_serial")
+        self.stmap_field = "_derived_stmap_source"
         self.link_field = self.flowpt_config["reel_shot_link_field"]
         self.project: dict[str, Any] | None = None
         self.sgf = self._connect()
@@ -134,13 +144,18 @@ class ShotgunFunctionFlowPTClient:
         reels = self._find_reels(shot_data)
         for reel in reels:
             reel["_resolved_plate_path"] = self._resolve_plate_field(reel)
+            reel[self.stmap_field] = self._derive_stmap_filename(reel)
             reel["_resolved_stmap_path"] = self._resolve_stmap_field(reel)
         return reels
 
     def _find_reels(self, shot_data: dict[str, Any]) -> list[dict[str, Any]]:
         fields = [
             "id", "code",
-            self.plate_path_field, self.stmap_field, self.link_field,
+            self.plate_path_field,
+            self.camera_field,
+            self.lens_field,
+            self.focal_length_field,
+            self.link_field,
         ]
         linked = shot_data.get("sg_reels") or shot_data.get("reel") or []
         if isinstance(linked, dict):
@@ -158,7 +173,7 @@ class ShotgunFunctionFlowPTClient:
                     return item
             raise ValueError(f"Reel {reel} was not found.")
         for item in reels:
-            if item.get(self.plate_path_field) and item.get(self.stmap_field):
+            if item.get(self.plate_path_field) and self._derive_stmap_filename(item):
                 return item
         return reels[0]
 
@@ -166,7 +181,65 @@ class ShotgunFunctionFlowPTClient:
         return resolve_plate_path(reel_data.get(self.plate_path_field), self.config)
 
     def _resolve_stmap_field(self, reel_data: dict[str, Any]) -> str:
-        return resolve_stmap_value(reel_data.get(self.stmap_field), self.config)
+        return resolve_stmap_value(self._derive_stmap_filename(reel_data), self.config)
+
+    def _derive_stmap_filename(self, reel_data: dict[str, Any]) -> str:
+        camera_name = self._first_entity_name(reel_data.get(self.camera_field))
+        lens_name = self._lens_entity_lens_name(reel_data.get(self.lens_field))
+        focal = self._focal_length_integer(reel_data.get(self.focal_length_field))
+        if not camera_name or not lens_name or focal is None:
+            return ""
+        camera_name = self._sanitize_stmap_part(camera_name)
+        lens_name = self._sanitize_stmap_part(lens_name)
+        return f"{camera_name}_{lens_name}_{focal}mm.exr"
+
+    def _first_entity(self, value: Any) -> dict[str, Any] | None:
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    return item
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _first_entity_name(self, value: Any) -> str:
+        entity = self._first_entity(value)
+        if entity:
+            return str(entity.get("name") or entity.get("code") or "").strip()
+        return str(value or "").strip()
+
+    def _lens_entity_lens_name(self, value: Any) -> str:
+        entity = self._first_entity(value)
+        if not entity:
+            return ""
+        direct_name = str(entity.get(self.lens_name_field) or "").strip()
+        if direct_name:
+            return direct_name
+        fetched = self._fetch_linked_entity(entity, ["id", "code", "name", self.lens_name_field, self.lens_serial_field])
+        if fetched:
+            return str(fetched.get(self.lens_name_field) or "").strip()
+        return ""
+
+    def _fetch_linked_entity(self, entity: dict[str, Any], fields: list[str]) -> dict[str, Any] | None:
+        entity_type = str(entity.get("type") or entity.get("entity_type") or "")
+        entity_id = entity.get("id")
+        if not entity_type or not entity_id:
+            return None
+        try:
+            matches = self.sgf._client._find(entity_type, [["id", "is", entity_id]], fields)
+        except Exception:
+            return None
+        return matches[0] if matches else None
+
+    def _focal_length_integer(self, value: Any) -> int | None:
+        if value in (None, ""):
+            return None
+        try:
+            return int(round(float(value)))
+        except (TypeError, ValueError):
+            return None
+
+    def _sanitize_stmap_part(self, value: str) -> str:
+        return re.sub(r"\s+", "", clean_path_text(value))
 
     def _raw_field_text(self, reel_data: dict[str, Any], field: str) -> str:
         value = reel_data.get(field)
@@ -187,9 +260,10 @@ class ShotgunFunctionFlowPTClient:
 
     def _to_plate_data(self, shot_data: dict[str, Any], reel_data: dict[str, Any]) -> PlateData:
         resolved_plate_path = self._resolve_plate_field(reel_data)
+        raw_stmap_path = self._derive_stmap_filename(reel_data)
+        reel_data[self.stmap_field] = raw_stmap_path
         resolved_stmap_path = self._resolve_stmap_field(reel_data)
         raw_plate_path = self._raw_field_text(reel_data, self.plate_path_field)
-        raw_stmap_path = self._raw_field_text(reel_data, self.stmap_field)
         source_frame_range = infer_sequence_frame_range(resolved_plate_path)
         source_timecode_range = infer_sequence_timecode_range(resolved_plate_path)
         frame_range = FrameRange(*source_frame_range) if source_frame_range else None
@@ -210,6 +284,12 @@ class ShotgunFunctionFlowPTClient:
                 "reel_id": reel_data.get("id"),
                 "plate_path_field": self.plate_path_field,
                 "stmap_field": self.stmap_field,
+                "stmap_source": "derived_from_camera_lens_focal_length",
+                "camera_field": self.camera_field,
+                "lens_field": self.lens_field,
+                "focal_length_field": self.focal_length_field,
+                "lens_name_field": self.lens_name_field,
+                "lens_serial_field": self.lens_serial_field,
                 "raw_plate_path": raw_plate_path,
                 "raw_stmap_path": raw_stmap_path,
             },

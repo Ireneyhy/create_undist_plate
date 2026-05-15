@@ -22,7 +22,7 @@ Render target is selected at run time. The UI offers `Render locally` and `Submi
 
 Output versions are always auto-incremented from the existing EXR publish folders; there is no manual version entry.
 
-By default, the tool loads `${K_SHOW}/Tools/config/create_undist_plate_config`. Before rendering, ensure the upstream launcher has exported the studio environment variables. The tool derives show and studio paths from `K_SHOW`, `K_TOOLS_ROOT`, `K_PIPELINE_API_MODULES_PATH`, and `K_GLOBAL_DEADLINE_PATH` instead of storing those paths in YAML.
+By default, the tool loads `${K_SHOW}/Tools/config/create_undist_plate_config.yaml`. Before rendering, ensure the upstream launcher has exported the studio environment variables. The tool derives show and studio paths from `K_SHOW`, `K_TOOLS_ROOT`, `K_PIPELINE_API_MODULES_PATH`, and `K_GLOBAL_DEADLINE_PATH` instead of storing those paths in YAML.
 
 Only `nuke_version` is stored in the show config. The runner resolves the local installed Nuke executable automatically, for example `/opt/Nuke16.0v8/Nuke16.0` on Linux, `C:/Program Files/Nuke16.0v*/Nuke16.0.exe` on Windows, or `/Applications/Nuke16.0v*.app/...` on macOS. If a local install cannot be found, it falls back to the Deadline Nuke plugin executable config for the same version.
 
@@ -54,13 +54,13 @@ The tool reads FlowPT data through the studio `shotgun_function` module. In the 
 
 Plate paths from FlowPT are always normalized through the studio `path_mappings.replace()` utility before validation/rendering. This handles cases where PM enters a Windows path but the render runs on Linux, or vice versa.
 
-STMap fields in FlowPT may be filename-only. A value like:
+STMap paths are derived from reel metadata instead of a direct STMap field. The reel links to a Lens entity; the tool reads `sg_lens_name` from that Lens entity. The filename is:
 
 ```text
-ARRIAlexa35Extream_LEITZPRIME_25_25mm
+{camera_name}_{lens_name}_{focal_length_integer}mm.exr
 ```
 
-resolves to:
+For example, camera `ARRIAlexa35Extream`, lens name `LEITZPRIME_25`, and focal length `25.0` resolves to:
 
 ```text
 {K_SHOW}/DistortionPlate/STmap/ARRIAlexa35Extream/ARRIAlexa35Extream_LEITZPRIME_25_25mm.exr
@@ -73,7 +73,11 @@ flowpt:
   project_code: ""                 # blank uses PRJ_CODE or K_PRJ_CODE
   reel_shot_link_field: shot_sg_reels_shots
   reel_plate_path_field: sg_platefilepath
-  reel_stmap_field: sg_stmap
+  reel_camera_field: sg_camera
+  reel_lens_field: sg_lens_serial_link
+  reel_focal_length_field: sg_focal_length
+  lens_lens_name_field: sg_lens_name
+  lens_serial_field: sg_lens_serial
 ```
 
 ## Data Flow

@@ -21,7 +21,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         default=str(default_config_path()),
-        help="Path to the tool config. Defaults to ${K_SHOW}/Tools/config/create_undist_plate_config.",
+        help="Path to the tool config. Defaults to ${K_SHOW}/Tools/config/create_undist_plate_config.yaml.",
     )
 
     parser.add_argument("--outputs", default="exr,jpg,thumbnail,txt", help="Comma-separated outputs: exr,jpg,thumbnail,txt.")
