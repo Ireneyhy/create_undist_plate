@@ -12,6 +12,11 @@ except ImportError:
     except ImportError as exc:
         raise ImportError("Install PySide6 or PySide2 to run the UI.") from exc
 
+try:
+    import qdarktheme
+except ImportError:
+    qdarktheme = None
+
 from .config import default_config_path, load_config
 from .flowpt_client import ShotgunFunctionFlowPTClient
 from .job_builder import JobBuilder
@@ -265,6 +270,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._main_client: ShotgunFunctionFlowPTClient | None = None
         self._main_client_config_path: str = ""
         self._reels_cache: dict[str, dict] = {}
+        self._pending_selection: dict[str, str] | None = None
         self._deadline_queue: list[dict] = []
         self._active_render_target = ""
         self._plate_path_field = "sg_platefilepath"
@@ -462,16 +468,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._loading_shots = True
         if hasattr(self, "reload_button"):
             self.reload_button.setEnabled(False)
-        self.status_label.setText("ShotGridのショットを読み込み中...")
-        self.sequence_combo.clear()
-        self.shot_combo.clear()
-        self._clear_reel_table()
-        self._shots = []
-        self._sequences = []
-        self._reels = []
+        self._pending_selection = self._capture_current_selection()
         self._reels_cache.clear()
         self._main_client = None
         self._main_client_config_path = ""
+        self.status_label.setText("ShotGrid 再読み込み中...")
         self._startup_shot_thread = QtCore.QThread(self)
         self._startup_shot_worker = ShotLoadWorker(self.config_edit.text().strip() or str(default_config_path()))
         self._startup_shot_worker.moveToThread(self._startup_shot_thread)
@@ -511,11 +512,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(str)
     def _shot_load_failed(self, message: str) -> None:
+        self._pending_selection = None
         self.status_label.setText("ShotGridのショット読み込みに失敗しました。")
         QtWidgets.QMessageBox.warning(self, "Create Undist Plate", message)
 
     def _populate_sequences(self) -> None:
-        selected = self.sequence_combo.currentText()
+        desired = (self._pending_selection or {}).get("sequence", "")
+        selected = desired or self.sequence_combo.currentText()
         self.sequence_combo.blockSignals(True)
         self.sequence_combo.clear()
         self.sequence_combo.addItem("すべてのシーケンス", "")
@@ -535,7 +538,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._filter_shots(self.shot_search_edit.text())
 
     def _filter_shots(self, text: str) -> None:
-        selected = self.shot_combo.currentText()
+        desired_shot = (self._pending_selection or {}).get("shot", "")
+        selected = desired_shot or self.shot_combo.currentText()
         selected_sequence = self.sequence_combo.currentData()
         selected_sequence_code = self._sequence_code(selected_sequence) if isinstance(selected_sequence, dict) else ""
         query = text.strip().lower()
@@ -650,8 +654,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._style_path_state_item(item, state)
                 self.reel_table.setItem(row, column, item)
         self.reel_table.blockSignals(False)
+        target_row = 0
+        desired_reel = (self._pending_selection or {}).get("reel", "")
+        if desired_reel:
+            for row, reel in enumerate(self._reels):
+                if str(reel.get("code") or "") == desired_reel:
+                    target_row = row
+                    break
+        self._pending_selection = None
         if self._reels:
-            self.reel_table.selectRow(0)
+            self.reel_table.selectRow(target_row)
         else:
             self._reel_selection_changed()
         self.status_label.setText(f"リールを {len(self._reels)} 件読み込みました。")
@@ -660,8 +672,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(str)
     def _reel_load_failed(self, message: str) -> None:
+        self._pending_selection = None
         self.status_label.setText("ShotGridのリール読み込みに失敗しました。")
         QtWidgets.QMessageBox.warning(self, "Create Undist Plate", message)
+
+    def _capture_current_selection(self) -> dict[str, str]:
+        sequence = self.sequence_combo.currentText().strip() if hasattr(self, "sequence_combo") else ""
+        shot = self.shot_combo.currentText().strip() if hasattr(self, "shot_combo") else ""
+        reel = ""
+        if hasattr(self, "reel_table"):
+            selected = self._selected_reel()
+            if isinstance(selected, dict):
+                reel = str(selected.get("code") or "")
+        return {"sequence": sequence, "shot": shot, "reel": reel}
 
     def _clear_reel_table(self) -> None:
         self.reel_table.clearContents()
@@ -1013,76 +1036,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self._worker = None
 
     def _apply_dark_theme(self) -> None:
+        if qdarktheme is None:
+            raise ImportError(
+                "qdarktheme is required for the UI theme. Install with: pip install pyqtdarktheme"
+            )
+        qdarktheme.setup_theme("dark")
         self.setStyleSheet(
             """
-            QWidget {
-                background: #15171c;
-                color: #e7eaf0;
-                font-size: 13px;
-            }
             QFrame#Panel {
-                background: #20242c;
-                border: 1px solid #343a46;
                 border-radius: 8px;
             }
             QLabel#FieldLabel {
-                color: #aeb6c6;
                 min-width: 62px;
             }
             QLabel#StatusLabel {
-                color: #b9c3d7;
                 padding-left: 2px;
             }
-            QLineEdit,
-            QPlainTextEdit {
-                background: #0f1116;
-                border: 1px solid #343a46;
-                border-radius: 5px;
-                selection-background-color: #3867d6;
-                padding: 7px 9px;
-            }
-            QLineEdit:focus,
-            QPlainTextEdit:focus {
-                border-color: #5f7fd8;
-            }
-            QRadioButton,
-            QCheckBox {
-                spacing: 7px;
-                color: #d9dee8;
-            }
-            QRadioButton::indicator,
-            QCheckBox::indicator {
-                width: 15px;
-                height: 15px;
-                border-radius: 3px;
-                border: 1px solid #5a6270;
-                background: #11141a;
-            }
-            QRadioButton::indicator:checked,
-            QCheckBox::indicator:checked {
-                background: #5f7fd8;
-                border-color: #7d98ea;
-            }
             QPushButton {
-                background: #2d3442;
-                border: 1px solid #465064;
-                border-radius: 5px;
-                padding: 7px 14px;
                 min-width: 86px;
-            }
-            QPushButton:hover {
-                background: #374052;
-            }
-            QPushButton:pressed {
-                background: #252b36;
-            }
-            QPushButton:disabled {
-                color: #747b88;
-                background: #20242b;
-                border-color: #303641;
-            }
-            QMessageBox {
-                background: #20242c;
             }
             """
         )
