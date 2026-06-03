@@ -10,6 +10,21 @@ from pathlib import Path
 from typing import Any
 
 
+# Frame-number padding declared in a template Write node's file knob, e.g.
+# ".../name_undist_v{###}.{########}.exr". Anchored at the end so the leading
+# version token ({###}) is never mistaken for the frame token. Matches the hash
+# form ({####}/####) and the printf form (%08d), with or without braces.
+TEMPLATE_FRAME_HASH_RE = re.compile(r"(#+)\}?\.[A-Za-z0-9]+$")
+TEMPLATE_FRAME_PRINTF_RE = re.compile(r"%0(\d+)d\}?\.[A-Za-z0-9]+$")
+# Frame token in the YAML-built output path that gets repadded to match.
+OUTPUT_FRAME_TOKEN_RE = re.compile(r"%0\d+d")
+
+# First frame of the renumbered undist output when the template carries a retime
+# node (node_names.retime). The plate's native range is mapped 1:1 (speed 1)
+# onto [RETIME_OUTPUT_START_FRAME, RETIME_OUTPUT_START_FRAME + span].
+RETIME_OUTPUT_START_FRAME = 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Prepare or execute one undistortion job inside Nuke.")
     parser.add_argument("--job-json", required=True)
@@ -62,9 +77,10 @@ def _prepare_scene(nuke, job: dict, render_sidecars: bool) -> tuple[dict, int, i
         colorspace=plate.get("colorspace"),
         frame_range=_plate_frame_range(plate),
     )
-    first = int(plate_node["first"].value())
-    last = int(plate_node["last"].value())
+    plate_first = int(plate_node["first"].value())
+    plate_last = int(plate_node["last"].value())
 
+    first, last = _configure_output_range(nuke, nodes, plate_first, plate_last)
     nuke.root()["first_frame"].setValue(first)
     nuke.root()["last_frame"].setValue(last)
 
@@ -73,6 +89,7 @@ def _prepare_scene(nuke, job: dict, render_sidecars: bool) -> tuple[dict, int, i
     job["resolution"] = resolution
     _set_resolution_environment(resolution)
     output_paths = _resolve_resolution_tokens(job["output_paths"], resolution)
+    output_paths = _apply_template_frame_padding(nuke, nodes, output_paths)
     job["output_paths"] = output_paths
     job["render_frame_range"] = {"first": first, "last": last}
     job["render_write_nodes"] = _sequence_write_nodes(job)
@@ -91,7 +108,7 @@ def _prepare_scene(nuke, job: dict, render_sidecars: bool) -> tuple[dict, int, i
         )
 
     if "txt" in output_paths:
-        _write_metadata_text(job, output_paths["txt"], resolution)
+        _write_metadata_text(job, output_paths["txt"], resolution, first, last)
     if render_sidecars and "thumbnail" in output_paths:
         nuke.execute(nodes["write_thumbnail"], first, first)
 
@@ -153,6 +170,38 @@ def _set_frame_knob(node, knob_name: str, value: int) -> None:
         node[knob_name].setValue(int(value))
 
 
+def _configure_output_range(nuke, nodes: dict, plate_first: int, plate_last: int) -> tuple[int, int]:
+    """Return the frame range to render the downstream Write nodes over.
+
+    When the template carries a retime node (node_names.retime), the plate's
+    native range is renumbered 1:1 (speed 1) onto a range starting at
+    RETIME_OUTPUT_START_FRAME so the undist plate begins at frame 1; the Write
+    nodes (which pull their in/out from the retime) are rendered over that output
+    range. Without a retime node the native plate range is rendered unchanged."""
+    retime_name = str(nodes.get("retime") or "").strip()
+    if not retime_name:
+        return plate_first, plate_last
+
+    node = nuke.toNode(retime_name)
+    if node is None:
+        raise RuntimeError(f"Nuke template is missing configured retime node: {retime_name}")
+
+    out_first = RETIME_OUTPUT_START_FRAME
+    out_last = out_first + (plate_last - plate_first)
+    _set_retime_knob(node, "input.first", plate_first)
+    _set_retime_knob(node, "input.last", plate_last)
+    _set_retime_knob(node, "output.first", out_first, lock="output.first_lock")
+    _set_retime_knob(node, "output.last", out_last)
+    return out_first, out_last
+
+
+def _set_retime_knob(node, knob_name: str, value: int, lock: str | None = None) -> None:
+    if knob_name in node.knobs():
+        node[knob_name].setValue(int(value))
+    if lock and lock in node.knobs():
+        node[lock].setValue(True)
+
+
 def _infer_render_resolution(nuke, nodes: dict, output_paths: dict, fallback_node) -> str:
     for output_name, node_key in (
         ("exr", "write_exr"),
@@ -206,19 +255,47 @@ def _resolve_resolution_tokens(output_paths: dict, resolution: str) -> dict:
     }
 
 
+def _apply_template_frame_padding(nuke, nodes: dict, output_paths: dict) -> dict:
+    """Override the frame-number padding of the sequence outputs with the width
+    declared in the matching template Write node. The YAML output_templates
+    padding (e.g. %08d) is kept as the fallback when the template Write node
+    declares no frame token."""
+    resolved = dict(output_paths)
+    for output_key, node_key in (("exr", "write_exr"), ("jpg", "write_jpg")):
+        if output_key not in resolved:
+            continue
+        node_name = nodes.get(node_key)
+        if not node_name:
+            continue
+        width = _template_frame_padding(_node(nuke, node_name))
+        if width:
+            resolved[output_key] = OUTPUT_FRAME_TOKEN_RE.sub(f"%0{width}d", str(resolved[output_key]))
+    return resolved
+
+
+def _template_frame_padding(node) -> int | None:
+    if "file" not in node.knobs():
+        return None
+    current = str(node["file"].value() or "")
+    hash_match = TEMPLATE_FRAME_HASH_RE.search(current)
+    if hash_match:
+        return len(hash_match.group(1))
+    printf_match = TEMPLATE_FRAME_PRINTF_RE.search(current)
+    if printf_match:
+        return int(printf_match.group(1))
+    return None
+
+
 def _set_resolution_environment(resolution: str) -> None:
     os.environ["Resolution_WxH"] = resolution
     os.environ["Resolution WxH"] = resolution
 
 
-def _write_metadata_text(job: dict, txt_path: str, resolution: str) -> None:
+def _write_metadata_text(
+    job: dict, txt_path: str, resolution: str, render_first: int, render_last: int
+) -> None:
     Path(txt_path).parent.mkdir(parents=True, exist_ok=True)
     plate = job.get("plate", {})
-    frame_range = plate.get("frame_range")
-    if isinstance(frame_range, dict):
-        frame_range_text = f"{frame_range.get('first', '')}-{frame_range.get('last', '')}"
-    else:
-        frame_range_text = ""
     width, height = resolution.split("x", 1) if "x" in resolution else ("", "")
     lines = [
         f"reelname {job.get('reel', '')}",
@@ -228,7 +305,7 @@ def _write_metadata_text(job: dict, txt_path: str, resolution: str) -> None:
         "",
         f"input/timecode {plate.get('tc_in') or ''}-{plate.get('tc_out') or ''}",
         "",
-        f"framerange {frame_range_text}",
+        f"framerange {render_first}-{render_last}",
     ]
     Path(txt_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 

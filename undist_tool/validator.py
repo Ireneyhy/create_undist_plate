@@ -100,6 +100,13 @@ class Validator:
                     f"nuke template is missing node_names.{key} node: {node_name}",
                 )
 
+        retime_name = str(self.config["node_names"].get("retime") or "")
+        if retime_name and not _template_has_node_name(template_text, retime_name):
+            result.add(
+                "ERROR",
+                f"nuke template is missing node_names.retime node: {retime_name}",
+            )
+
 
 def _template_has_node_name(template_text: str, node_name: str) -> bool:
     pattern = rf"(?m)^\s*name\s+{re.escape(node_name)}\s*$"
