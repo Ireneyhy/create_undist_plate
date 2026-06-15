@@ -136,24 +136,42 @@ def _sequence_frame_regex(plate_path: str) -> re.Pattern[str] | None:
     return None
 
 
-def _read_exr_timecode(path: Path) -> str | None:
+def _require_openexr():
+    """Return the OpenEXR module, raising an actionable error when it is missing.
+
+    A missing OpenEXR is an environment/configuration problem (the wrong
+    interpreter, or the package not installed on a render/submit machine), not a
+    property of the plate, so it must surface loudly instead of silently
+    producing a blank timecode."""
     try:
         import OpenEXR  # type: ignore
-    except ImportError:
-        return None
+    except ImportError as exc:
+        raise RuntimeError(
+            "OpenEXR is required to read plate timecode but could not be imported "
+            f"by this Python interpreter ({sys.executable}). Install it "
+            "(e.g. pip install OpenEXR) or point the launcher at an interpreter "
+            "that has it."
+        ) from exc
+    return OpenEXR
 
+
+def _read_exr_timecode(path: Path) -> str | None:
+    OpenEXR = _require_openexr()
     try:
         timecode = OpenEXR.InputFile(str(path)).header().get("timeCode")
-        if timecode is None:
-            return None
-        return (
-            f"{int(timecode.hours):02d}:"
-            f"{int(timecode.minutes):02d}:"
-            f"{int(timecode.seconds):02d}:"
-            f"{int(timecode.frame):02d}"
-        )
-    except Exception:
+    except Exception as exc:
+        # A read/decode failure is specific to this file (e.g. no timeCode
+        # attribute), not an environment problem: skip it but stay visible.
+        print(f"WARNING: could not read EXR timecode from {path}: {exc}", file=sys.stderr)
         return None
+    if timecode is None:
+        return None
+    return (
+        f"{int(timecode.hours):02d}:"
+        f"{int(timecode.minutes):02d}:"
+        f"{int(timecode.seconds):02d}:"
+        f"{int(timecode.frame):02d}"
+    )
 
 
 def _first_existing_exr_file(exr_path: str) -> Path | None:
