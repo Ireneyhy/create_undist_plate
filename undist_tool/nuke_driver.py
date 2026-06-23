@@ -19,10 +19,13 @@ TEMPLATE_FRAME_PRINTF_RE = re.compile(r"%0(\d+)d\}?\.[A-Za-z0-9]+$")
 # Frame token in the YAML-built output path that gets repadded to match.
 OUTPUT_FRAME_TOKEN_RE = re.compile(r"%0\d+d")
 
-# First frame of the renumbered undist output when the template carries a retime
-# node (node_names.retime). The plate's native range is mapped 1:1 (speed 1)
-# onto [RETIME_OUTPUT_START_FRAME, RETIME_OUTPUT_START_FRAME + span].
-RETIME_OUTPUT_START_FRAME = 1
+# Fallback first frame of the renumbered undist output when the template's retime
+# node (node_names.retime) does not itself specify an output.first. The artist
+# sets the start frame on the retime node in the template (e.g. 1 or 1001); the
+# driver honours that and only uses this default when the node carries no usable
+# value. The plate's native range is mapped 1:1 (speed 1) onto
+# [start, start + span].
+RETIME_OUTPUT_START_FRAME = 1001
 
 
 def main() -> int:
@@ -174,10 +177,12 @@ def _configure_output_range(nuke, nodes: dict, plate_first: int, plate_last: int
     """Return the frame range to render the downstream Write nodes over.
 
     When the template carries a retime node (node_names.retime), the plate's
-    native range is renumbered 1:1 (speed 1) onto a range starting at
-    RETIME_OUTPUT_START_FRAME so the undist plate begins at frame 1; the Write
-    nodes (which pull their in/out from the retime) are rendered over that output
-    range. Without a retime node the native plate range is rendered unchanged."""
+    native range is renumbered 1:1 (speed 1) onto a range whose start frame is
+    taken from the retime node's own output.first (so the artist controls whether
+    the plate begins at 1, 1001, ...); RETIME_OUTPUT_START_FRAME is only the
+    fallback when the node carries no usable value. The Write nodes (which pull
+    their in/out from the retime) are rendered over that output range. Without a
+    retime node the native plate range is rendered unchanged."""
     retime_name = str(nodes.get("retime") or "").strip()
     if not retime_name:
         return plate_first, plate_last
@@ -186,13 +191,29 @@ def _configure_output_range(nuke, nodes: dict, plate_first: int, plate_last: int
     if node is None:
         raise RuntimeError(f"Nuke template is missing configured retime node: {retime_name}")
 
-    out_first = RETIME_OUTPUT_START_FRAME
+    out_first = _retime_output_start(node)
     out_last = out_first + (plate_last - plate_first)
     _set_retime_knob(node, "input.first", plate_first)
     _set_retime_knob(node, "input.last", plate_last)
     _set_retime_knob(node, "output.first", out_first, lock="output.first_lock")
     _set_retime_knob(node, "output.last", out_last)
     return out_first, out_last
+
+
+def _retime_output_start(node) -> int:
+    """Return the start frame for the renumbered output.
+
+    Honour the output.first the artist set on the retime node in the template;
+    fall back to RETIME_OUTPUT_START_FRAME only when the knob is absent or holds
+    a non-positive/unreadable value (e.g. a default of 0)."""
+    if "output.first" in node.knobs():
+        try:
+            value = int(node["output.first"].value())
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            return value
+    return RETIME_OUTPUT_START_FRAME
 
 
 def _set_retime_knob(node, knob_name: str, value: int, lock: str | None = None) -> None:
