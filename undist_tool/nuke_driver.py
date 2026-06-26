@@ -27,14 +27,6 @@ OUTPUT_FRAME_TOKEN_RE = re.compile(r"%0\d+d")
 # [start, start + span].
 RETIME_OUTPUT_START_FRAME = 1001
 
-# Canonical "no lens filter" value for the OCIOLookTransform FILTER context. The
-# OCIO config ships luts/filter/NOLOOK.clf (an identity) and declares
-# `environment: FILTER: NOLOOK`, so a reel with no Lens Filter resolves to a
-# harmless no-op. An empty value1 instead yields filter/.clf, which does not
-# exist and aborts the render (the template's disable expression does not catch
-# it), so the driver substitutes NOLOOK rather than leaving value1 blank.
-NO_FILTER_LOOK = "NOLOOK"
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Prepare or execute one undistortion job inside Nuke.")
@@ -257,9 +249,8 @@ def _configure_filter_look(nuke, nodes: dict, plate: dict) -> None:
     neutralise the plate. Its OCIO 'FILTER' look resolves filter/${FILTER}.clf via
     the Context variable on key1/value1, so the driver only needs to write the
     clf basename into value1 (key1 stays 'FILTER'). When the reel has no Lens
-    Filter the driver writes NOLOOK (filter/NOLOOK.clf is the config's identity)
-    rather than leaving value1 blank, which would resolve to filter/.clf and abort
-    the render. NOLOOK leaves the plate as shot."""
+    Filter value1 is left blank; the template handles that blank case (its disable
+    expression turns the node off), leaving the plate as shot."""
     look_name = str(nodes.get("filter_look") or "").strip()
     if not look_name:
         return
@@ -267,7 +258,7 @@ def _configure_filter_look(nuke, nodes: dict, plate: dict) -> None:
     if node is None:
         raise RuntimeError(f"Nuke template is missing configured filter look node: {look_name}")
 
-    filter_value = str(plate.get("lens_filter") or "").strip() or NO_FILTER_LOOK
+    filter_value = str(plate.get("lens_filter") or "").strip()
     if "key1" in node.knobs():
         node["key1"].setValue("FILTER")
     if "value1" in node.knobs():
