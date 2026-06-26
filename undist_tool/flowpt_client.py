@@ -44,7 +44,7 @@ class ShotgunFunctionFlowPTClient:
         self.focal_length_field = self.flowpt_config.get("reel_focal_length_field", "sg_focal_length")
         self.lens_name_field = self.flowpt_config.get("lens_lens_name_field", "sg_lens_name")
         self.lens_serial_field = self.flowpt_config.get("lens_serial_field", "sg_lens_serial")
-        self.lens_filter_field = self.flowpt_config.get("reel_lens_filter_field", "sg_lens_field")
+        self.lens_filter_field = self.flowpt_config.get("reel_lens_filter_field", "sg_lens_filter")
         self.stmap_field = "_derived_stmap_source"
         self.link_field = self.flowpt_config["reel_shot_link_field"]
         self.project: dict[str, Any] | None = None

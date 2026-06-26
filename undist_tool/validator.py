@@ -41,7 +41,7 @@ class Validator:
         if not (plate.lens_filter or "").strip():
             result.add(
                 "WARNING",
-                "reel has no Lens Filter (sg_lens_field): filter-cancel look will be "
+                "reel has no Lens Filter (sg_lens_filter): filter-cancel look will be "
                 "disabled and the plate is left as shot.",
             )
 
