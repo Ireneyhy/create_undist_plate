@@ -17,7 +17,7 @@ try:
 except ImportError:
     qdarktheme = None
 
-from .config import default_config_path, load_config
+from .config import default_config_path, load_config, ocio_config_path
 from .flowpt_client import ShotgunFunctionFlowPTClient
 from .job_builder import JobBuilder
 from .models import PlateData
@@ -307,6 +307,15 @@ class MainWindow(QtWidgets.QMainWindow):
         config_row.addWidget(self.reload_button, 0)
         form_layout.addLayout(config_row)
 
+        ocio_row = QtWidgets.QHBoxLayout()
+        self.ocio_edit = QtWidgets.QLineEdit()
+        self.ocio_edit.setReadOnly(True)
+        self.ocio_edit.setObjectName("OcioPath")
+        ocio_row.addWidget(self._label("OCIO"), 0)
+        ocio_row.addWidget(self.ocio_edit, 1)
+        form_layout.addLayout(ocio_row)
+        self._refresh_ocio_display()
+
         input_grid = QtWidgets.QGridLayout()
         input_grid.setHorizontalSpacing(12)
         input_grid.setVerticalSpacing(10)
@@ -357,8 +366,8 @@ class MainWindow(QtWidgets.QMainWindow):
         queue_add_row = QtWidgets.QHBoxLayout()
         self.add_queue_button = QtWidgets.QPushButton("キューに入れる")
         self.add_queue_button.clicked.connect(self._add_selected_to_queue)
-        queue_add_row.addWidget(self.add_queue_button)
         queue_add_row.addStretch(1)
+        queue_add_row.addWidget(self.add_queue_button)
         form_layout.addLayout(queue_add_row)
 
         self.queue_table = QtWidgets.QTableWidget(0, 3)
@@ -435,6 +444,24 @@ class MainWindow(QtWidgets.QMainWindow):
         label = QtWidgets.QLabel(text)
         label.setObjectName("FieldLabel")
         return label
+
+    def _refresh_ocio_display(self) -> None:
+        """Show the OCIO config Nuke will inherit from the OCIO env var.
+
+        It is read-only because colour management comes from the launcher
+        environment, not this tool; flag when it is unset or missing on disk so a
+        wrong/absent config is caught before a render rather than after."""
+        path = ocio_config_path()
+        if not path:
+            self.ocio_edit.setText("未設定 (OCIO 環境変数なし)")
+            self.ocio_edit.setToolTip("OCIO 環境変数が設定されていません。ランチャーの設定を確認してください。")
+        elif not Path(path).exists():
+            self.ocio_edit.setText(f"{Path(path).name}  (見つかりません)")
+            self.ocio_edit.setToolTip(f"OCIO 環境変数のパスが存在しません: {path}")
+        else:
+            self.ocio_edit.setText(Path(path).name)
+            self.ocio_edit.setToolTip(path)
+        self.ocio_edit.setCursorPosition(0)
 
     def _plain_text_no_wrap(self):
         no_wrap = getattr(QtWidgets.QPlainTextEdit, "NoWrap", None)

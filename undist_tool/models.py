@@ -26,6 +26,7 @@ class PlateData:
     tc_out: str | None = None
     width: int | None = None
     height: int | None = None
+    lens_filter: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

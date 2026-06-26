@@ -32,7 +32,18 @@ class Validator:
         self._validate_input_path(result, "nuke template", str(self.config["nuke_template"]))
         self._validate_node_names(result, outputs)
         self._validate_template_node_names(result, outputs)
+        self._validate_lens_filter(result, plate)
         return result
+
+    def _validate_lens_filter(self, result: ValidationResult, plate: PlateData) -> None:
+        if not str(self.config["node_names"].get("filter_look") or ""):
+            return
+        if not (plate.lens_filter or "").strip():
+            result.add(
+                "WARNING",
+                "reel has no Lens Filter (sg_lens_field): filter-cancel look will be "
+                "disabled and the plate is left as shot.",
+            )
 
     def _validate_shotgrid_value(self, result: ValidationResult, label: str, value: str) -> None:
         if not value.strip():
@@ -105,6 +116,13 @@ class Validator:
             result.add(
                 "ERROR",
                 f"nuke template is missing node_names.retime node: {retime_name}",
+            )
+
+        filter_look_name = str(self.config["node_names"].get("filter_look") or "")
+        if filter_look_name and not _template_has_node_name(template_text, filter_look_name):
+            result.add(
+                "ERROR",
+                f"nuke template is missing node_names.filter_look node: {filter_look_name}",
             )
 
 

@@ -72,6 +72,7 @@ def _prepare_scene(nuke, job: dict, render_sidecars: bool) -> tuple[dict, int, i
     nodes = job["node_names"]
 
     nuke.scriptOpen(job["nuke_template"])
+    _apply_ocio_config(nuke)
 
     plate_node = _set_read_node(
         nuke,
@@ -88,6 +89,7 @@ def _prepare_scene(nuke, job: dict, render_sidecars: bool) -> tuple[dict, int, i
     nuke.root()["last_frame"].setValue(last)
 
     _set_read_node(nuke, nodes["stmap_read"], plate["stmap_path"])
+    _configure_filter_look(nuke, nodes, plate)
     resolution = _infer_render_resolution(nuke, nodes, job["output_paths"], plate_node)
     job["resolution"] = resolution
     _set_resolution_environment(resolution)
@@ -214,6 +216,53 @@ def _retime_output_start(node) -> int:
         if value > 0:
             return value
     return RETIME_OUTPUT_START_FRAME
+
+
+def _apply_ocio_config(nuke) -> None:
+    """Bake the launcher's OCIO config (the OCIO env var) into the Root node.
+
+    The template Root pins a custom OCIO config (OCIO_config=custom,
+    customOCIOConfigPath=...) which overrides the OCIO environment variable, so a
+    stale pinned path silently wins over the SG->launcher->tool config and looks
+    like 'FILTER' go missing. The OCIO env var is the source of truth the UI
+    displays, so rewrite the Root to use it; baking the absolute path also means
+    the render no longer depends on the OCIO env var surviving to the Deadline
+    worker. Without an OCIO env var the template's own setting is left intact."""
+    ocio_path = os.getenv("OCIO", "").strip()
+    if not ocio_path:
+        return
+    root = nuke.root()
+    knobs = root.knobs()
+    if "colorManagement" in knobs:
+        root["colorManagement"].setValue("OCIO")
+    if "OCIO_config" in knobs:
+        root["OCIO_config"].setValue("custom")
+    if "customOCIOConfigPath" in knobs:
+        root["customOCIOConfigPath"].setValue(ocio_path)
+    print(f">>> OCIO config: {ocio_path}")
+
+
+def _configure_filter_look(nuke, nodes: dict, plate: dict) -> None:
+    """Feed the reel's Lens Filter into the filter-cancel OCIOLookTransform.
+
+    The template node (node_names.filter_look) cancels the on-set lens filter to
+    neutralise the plate. Its OCIO 'FILTER' look resolves filter/${FILTER}.clf via
+    the Context variable on key1/value1, so the driver only needs to write the
+    clf basename into value1 (key1 stays 'FILTER'). When the reel has no Lens
+    Filter the value is left blank: the look cannot resolve and the template's
+    `disable {{error}}` expression turns the node off, leaving the plate as shot."""
+    look_name = str(nodes.get("filter_look") or "").strip()
+    if not look_name:
+        return
+    node = nuke.toNode(look_name)
+    if node is None:
+        raise RuntimeError(f"Nuke template is missing configured filter look node: {look_name}")
+
+    filter_value = str(plate.get("lens_filter") or "").strip()
+    if "key1" in node.knobs():
+        node["key1"].setValue("FILTER")
+    if "value1" in node.knobs():
+        node["value1"].setValue(filter_value)
 
 
 def _set_retime_knob(node, knob_name: str, value: int, lock: str | None = None) -> None:

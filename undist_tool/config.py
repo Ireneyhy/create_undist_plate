@@ -51,6 +51,15 @@ def default_config_path() -> Path:
     return Path("config.yaml")
 
 
+def ocio_config_path() -> str:
+    """Return the OCIO config the launcher exported via the OCIO env var.
+
+    Colour management (including the filter-cancel OCIOLookTransform's 'FILTER'
+    look) is inherited from the OCIO environment variable rather than this tool's
+    YAML, so the UI surfaces it to make the active config visible and auditable."""
+    return os.getenv("OCIO", "").strip()
+
+
 def load_config(path: Path) -> dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")

@@ -44,6 +44,7 @@ class ShotgunFunctionFlowPTClient:
         self.focal_length_field = self.flowpt_config.get("reel_focal_length_field", "sg_focal_length")
         self.lens_name_field = self.flowpt_config.get("lens_lens_name_field", "sg_lens_name")
         self.lens_serial_field = self.flowpt_config.get("lens_serial_field", "sg_lens_serial")
+        self.lens_filter_field = self.flowpt_config.get("reel_lens_filter_field", "sg_lens_field")
         self.stmap_field = "_derived_stmap_source"
         self.link_field = self.flowpt_config["reel_shot_link_field"]
         self.project: dict[str, Any] | None = None
@@ -229,6 +230,7 @@ class ShotgunFunctionFlowPTClient:
             self.camera_field,
             self.lens_field,
             self.focal_length_field,
+            self.lens_filter_field,
             self.link_field,
         ]
         linked = shot_data.get("sg_reels") or shot_data.get("reel") or []
@@ -315,6 +317,24 @@ class ShotgunFunctionFlowPTClient:
     def _sanitize_stmap_part(self, value: str) -> str:
         return re.sub(r"\s+", "", clean_path_text(value))
 
+    def _lens_filter_text(self, reel_data: dict[str, Any]) -> str:
+        """Return the Lens Filter clf basename for the OCIOLookTransform context.
+
+        The OCIO 'FILTER' look resolves filter/${FILTER}.clf via search_path, so
+        the context value must be the bare basename with no path and no .clf
+        suffix; strip a stray extension if the FlowPT field carries one."""
+        value = reel_data.get(self.lens_filter_field)
+        if isinstance(value, list):
+            value = next((item for item in value if item), None)
+        if isinstance(value, dict):
+            text = str(value.get("name") or value.get("code") or value.get("content") or "")
+        else:
+            text = str(value) if value is not None else ""
+        text = clean_path_text(text).replace("\\", "/").rsplit("/", 1)[-1]
+        if text.lower().endswith(".clf"):
+            text = text[: -len(".clf")]
+        return text
+
     def _raw_field_text(self, reel_data: dict[str, Any], field: str) -> str:
         value = reel_data.get(field)
         if isinstance(value, dict):
@@ -343,6 +363,7 @@ class ShotgunFunctionFlowPTClient:
         frame_range = FrameRange(*source_frame_range) if source_frame_range else None
         tc_in = source_timecode_range[0] if source_timecode_range else None
         tc_out = source_timecode_range[1] if source_timecode_range else None
+        lens_filter = self._lens_filter_text(reel_data)
 
         return PlateData(
             shot=shot_data["code"],
@@ -353,6 +374,7 @@ class ShotgunFunctionFlowPTClient:
             frame_range=frame_range,
             tc_in=tc_in,
             tc_out=tc_out,
+            lens_filter=lens_filter or None,
             metadata={
                 "shot_id": shot_data.get("id"),
                 "reel_id": reel_data.get("id"),
@@ -364,6 +386,7 @@ class ShotgunFunctionFlowPTClient:
                 "focal_length_field": self.focal_length_field,
                 "lens_name_field": self.lens_name_field,
                 "lens_serial_field": self.lens_serial_field,
+                "lens_filter_field": self.lens_filter_field,
                 "raw_plate_path": raw_plate_path,
                 "raw_stmap_path": raw_stmap_path,
             },
