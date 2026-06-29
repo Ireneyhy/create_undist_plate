@@ -247,10 +247,12 @@ def _configure_filter_look(nuke, nodes: dict, plate: dict) -> None:
 
     The template node (node_names.filter_look) cancels the on-set lens filter to
     neutralise the plate. Its OCIO 'FILTER' look resolves filter/${FILTER}.clf via
-    the Context variable on key1/value1, so the driver only needs to write the
-    clf basename into value1 (key1 stays 'FILTER'). When the reel has no Lens
-    Filter value1 is left blank; the template handles that blank case (its disable
-    expression turns the node off), leaving the plate as shot."""
+    the Context variable on key1/value1. When the reel has a Lens Filter the driver
+    sets BOTH key1='FILTER' and value1=<clf basename> so the Context drives the
+    look. When the reel has no Lens Filter both key1 and value1 are left blank: a
+    blank key adds no Context override (an empty FILTER value would otherwise
+    resolve filter/.clf and error out even with the node disabled), so the plate is
+    left as shot."""
     look_name = str(nodes.get("filter_look") or "").strip()
     if not look_name:
         return
@@ -259,11 +261,12 @@ def _configure_filter_look(nuke, nodes: dict, plate: dict) -> None:
         raise RuntimeError(f"Nuke template is missing configured filter look node: {look_name}")
 
     filter_value = str(plate.get("lens_filter") or "").strip()
+    key_value = "FILTER" if filter_value else ""
     if "key1" in node.knobs():
-        node["key1"].setValue("FILTER")
+        node["key1"].setValue(key_value)
     if "value1" in node.knobs():
         node["value1"].setValue(filter_value)
-    print(f">>> filter look {look_name}: value1={filter_value}")
+    print(f">>> filter look {look_name}: key1={key_value!r} value1={filter_value!r}")
 
 
 def _set_retime_knob(node, knob_name: str, value: int, lock: str | None = None) -> None:
