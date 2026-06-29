@@ -2,6 +2,8 @@
 
 CLI-first scaffold for an undistortion plate pipeline. It builds a validated job JSON from shot/reel data, then runs a Nuke template headlessly.
 
+> **Note:** This tool integrates with a studio VFX pipeline. It expects ShotGrid/FlowPT access through an in-house `shotgun_function` module and path-mapping utilities (located via `K_PIPELINE_API_MODULES_PATH`), a launcher that exports the studio environment variables, and a Nuke template. It is published as a reference implementation and is not runnable standalone without those pipeline components.
+
 ## Dark UI
 
 ```bash
@@ -13,7 +15,7 @@ The UI uses PySide6 when available and falls back to PySide2. It loads shots and
 ## CLI Command
 
 ```bash
-python3 main.py --shot CHJ2_111A_0010
+python3 main.py --shot SHOW_010A_0010
 ```
 
 Plate Read node colorspace is selected at run time. The UI exposes a dropdown with `ACES2065-1` and `ACEScg`; the CLI accepts `--colorspace ACES2065-1` or `--colorspace ACEScg`.
@@ -60,10 +62,10 @@ STMap paths are derived from reel metadata instead of a direct STMap field. The 
 {camera_name}_{lens_name}_{focal_length_integer}mm.exr
 ```
 
-For example, camera `ARRIAlexa35Extream`, lens name `LEITZPRIME_25`, and focal length `25.0` resolves to:
+For example, camera `CameraModel`, lens name `LensModel_25`, and focal length `25.0` resolves to:
 
 ```text
-{K_SHOW}/DistortionPlate/STmap/ARRIAlexa35Extream/ARRIAlexa35Extream_LEITZPRIME_25_25mm.exr
+{K_SHOW}/DistortionPlate/STmap/CameraModel/CameraModel_LensModel_25_25mm.exr
 ```
 
 Configure the exact custom field codes in the show config:

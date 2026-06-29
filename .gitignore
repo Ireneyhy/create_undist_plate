@@ -5,3 +5,5 @@ outputs/
 show_configs
 
 .idea
+.codex
+.pytest_cache/
